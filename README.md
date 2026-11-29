@@ -152,7 +152,27 @@ is about 4 points lower in both runs. That is within this benchmark's run-to-run
 runs of one setup), so it may or may not be a real cost of the 3-bit weights. On sixcat the two profiles are within
 half a point.
 
-A full MGSM run (250 problems per language, fast against exact) is queued as an addendum.
+### Addendum: full MGSM, `--fast` against `--exact`
+
+All 2,750 problems (250 in each of 11 languages), greedy, with a 768-token answer limit. Both arms ran on
+`d7c0343` with the same problems, paired.
+
+| | `--exact` | `--fast` | difference [95%] | p |
+|---|---:|---:|---:|---:|
+| **All 11 languages** | 86.7% | 86.2% | −0.5 pts [−1.5, +0.5] | 0.40 |
+| English | 235 | 230 | | 0.27 |
+| Other 10 languages | 2,149 | 2,141 | | 0.61 |
+
+| Language | bn | de | en | es | fr | ja | ru | sw | te | th | zh |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `--exact` | 215 | 220 | 235 | 228 | 213 | 213 | 226 | 211 | 192 | 221 | 210 |
+| `--fast` | 206 | 220 | 230 | 221 | 218 | 210 | 223 | 204 | 202 | 214 | 223 |
+
+The two profiles are within noise overall, in English and outside English. Chinese is the one language where
+they clearly differ (p 0.002), and there `--fast` scores higher. `--exact` answers run longer (373 tokens against
+343 on average), and 13 of the 15 Chinese problems that only `--fast` solved, and all 22 such Telugu problems, were
+`--exact` answers cut off at the 768-token limit. So those gaps measure answer length under a tight limit rather
+than reasoning.
 
 ## Non-English text
 
