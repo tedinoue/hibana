@@ -18,16 +18,24 @@ from dataclasses import dataclass
 
 import torch
 
+from hibana import fork
+
 def _pinned_tolist(t: torch.Tensor) -> list:
     key = (t.dtype, tuple(t.shape))
     buf = _PINNED_DTOH_CACHE.get(key)
     if buf is None:
-        buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        with torch.inference_mode(False):  # a normal tensor: the cache is reused inside and outside inference mode
+            buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
         _PINNED_DTOH_CACHE[key] = buf
     buf.copy_(t, non_blocking=False)
     return buf.tolist()
 
 _PINNED_DTOH_CACHE: dict = {}
+
+
+def _tolist(t: torch.Tensor) -> list:
+    """Recipe 0004's pinned download under HIBANA_FORK=fast; upstream's .tolist() otherwise."""
+    return _pinned_tolist(t) if fork.fast() else t.tolist()
 
 from hibana.engine.context import ForwardContext
 from hibana.engine.request import Request
@@ -650,7 +658,7 @@ class SpecDecoder:
             # did not rank first. Downloaded with everything else, one sync.
             flags_t = (prefix.bool() & ~exact) if relaxed is not None else torch.zeros_like(exact)
             self.waiting()
-            packed = _pinned_tolist(torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1))
+            packed = _tolist(torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             z_l = [row[k:2 * k + 1] for row in packed]
             acc = [row[2 * k + 1] for row in packed]
@@ -664,7 +672,7 @@ class SpecDecoder:
             # laws wider than the candidates, verify row by row (`verify_rows`).
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
-            if think_bias:  # host path: add the </think> bias unless the device decision graph already did
+            if think_bias and fork.fast():  # host path: add the </think> bias unless the device decision graph already did
                 with torch.inference_mode():
                     for _i, _req in enumerate(reqs):
                         _tb = _think_close_bias(_req)
@@ -699,7 +707,7 @@ class SpecDecoder:
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))
                     target_rows.append(torch.full((s_len,), -1, dtype=y.dtype, device=y.device).index_put_((a_t.reshape(1),), c_t.reshape(1)))
-            packed = _pinned_tolist(torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
+            packed = _tolist(torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
                                 torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             acc = [row[k] for row in packed]

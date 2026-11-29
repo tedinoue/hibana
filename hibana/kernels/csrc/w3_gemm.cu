@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -666,6 +668,13 @@ constexpr int kWide = 112;
 // plan words: D, the expert of each slot, the slot starts (D + 1 of them)
 constexpr int kPlanExp = 1, kPlanStart = kPlanExp + kE, kPlanWords = kPlanStart + kE + 1;
 constexpr int kGridY = 64;  // gemm_kernel grid rows for calls of more than 16 rows (blocks stride over the experts)
+
+// HIBANA_FORK=fast (hibana/fork.py writes the normalized mode before any extension loads): the recipe's decode
+// kernel and PDL for gated shapes, and the strided expert grid; standard launches what upstream launches.
+static bool fork_fast() {
+  static const bool fast = [] { const char* m = std::getenv("HIBANA_FORK"); return m != nullptr && std::strcmp(m, "fast") == 0; }();
+  return fast;
+}
 // Wide calls (`Params::work`): plan word kPlanWords holds W, and work[2 w], work[2 w + 1] the distinct slot and the
 // first pair of the w-th pass (kWide pairs at most), the passes of a slot adjacent and the slots in ascending order.
 constexpr int kPlanWork = kPlanWords;
@@ -1392,7 +1401,8 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
   // Nemotron's decode calls chain their four launches (and the small-call kernels around them, `nemotron_moe.cu`) by
   // programmatic dependent launch; the arithmetic is the same either way
-  const bool pdl = M <= 16;
+  const bool fast = fork_fast();
+  const bool pdl = fast ? M <= 16 : (!S::GATED && M <= 16);  // upstream: no PDL for gated (Flash-Next) shapes
   auto launch = [&](void (*kernel)(const Params), dim3 grid, dim3 block) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
@@ -1407,10 +1417,15 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   };
   launch(prep_kernel<S>, M + 1, 512);
   if (M <= 16) {
+    bool done = false;
     if constexpr (S::GATED) {
-      launch(gemm_decode_nw<S, true, 2>, dim3(kN1 / 64, slots), 64);
-      launch(gemm_decode_nw<S, false, 2>, dim3(kH / 64, slots), 64);
-    } else {
+      if (fast) {  // recipe 0004
+        launch(gemm_decode_nw<S, true, 2>, dim3(kN1 / 64, slots), 64);
+        launch(gemm_decode_nw<S, false, 2>, dim3(kH / 64, slots), 64);
+        done = true;
+      }
+    }
+    if (!done) {
       launch(gemm_kernel<S, true, 1>, dim3(kN1 / kBlockRows, slots), kWarps * 32);
       launch(gemm_kernel<S, false, 1>, dim3(kH / kBlockRows, slots), kWarps * 32);
     }
@@ -1418,7 +1433,7 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
     gemm_pass_kernel<S, true><<<dim3(kN1 / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
     gemm_pass_kernel<S, false><<<dim3(kH / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
   } else {
-    const int gy = std::min(slots, kGridY);
+    const int gy = fast ? std::min(slots, kGridY) : slots;  // standard: one block row per slot, as upstream
     gemm_kernel<S, true, 4><<<dim3(kN1 / kBlockRows, gy), kWarps * 32, 0, stream>>>(p);
     gemm_kernel<S, false, 4><<<dim3(kH / kBlockRows, gy), kWarps * 32, 0, stream>>>(p);
   }

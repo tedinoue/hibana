@@ -488,9 +488,11 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     experts, renormalized over them. Four launches, no atomics (the same bits on every run), no host sync:
     graph-capturable."""
     r, e = logits.shape
-    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES)
-    parseval = os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
-    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0")
+    from hibana import fork
+    fast = fork.fast()  # recipe 0004's route settings; upstream (standard) reads none of them
+    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES) if fast else ROUTE_CANDIDATES
+    parseval = fast and os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
+    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0") if fast else 0.0
     block, cp = triton.next_power_of_2(e), triton.next_power_of_2(cands)
     nw = block // 32
     dev = logits.device
@@ -513,7 +515,8 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
                                  HAS_SLOTS=slots is not None, num_warps=4)
     # the rows take their candidates in the set in rank order: a row's top `keep` are in it, so they come first
     _route_pick_kernel[(triton.cdiv(r, rb),)](sl, cand, p, chosen, ids, w, r, k, NW=nw, RB=rb, num_warps=4,
-                                              KP=triton.next_power_of_2(k), NONE=e, REPEAT=repeat, PARSEVAL=parseval, BETA=beta, **common)
+                                              KP=triton.next_power_of_2(k), NONE=e, REPEAT=repeat,
+                                              **(dict(PARSEVAL=parseval, BETA=beta) if fast else {}), **common)
     return ids, w
 
 

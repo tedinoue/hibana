@@ -9,6 +9,7 @@ import os
 _MODE = (os.environ.get("HIBANA_FORK", "standard").strip().lower() or "standard")
 if _MODE not in ("standard", "fast"):
     raise ValueError(f"HIBANA_FORK must be standard or fast, got {_MODE!r}")
+os.environ["HIBANA_FORK"] = _MODE  # the normalized mode, for the CUDA extensions (w3_gemm.cu reads it once)
 
 
 def mode() -> str:

@@ -25,7 +25,9 @@ import collections
 import os
 import sys
 
-_ENABLED = os.environ.get("HIBANA_THINK_GUARD", "0") == "1"
+from hibana import fork  # noqa: E402  (upstream, HIBANA_FORK=standard, has no think guard)
+
+_ENABLED = fork.fast() and os.environ.get("HIBANA_THINK_GUARD", "0") == "1"
 _OPEN_ID = int(os.environ.get("HIBANA_THINK_OPEN_ID", "248068"))
 _CLOSE_ID = int(os.environ.get("HIBANA_THINK_CLOSE_ID", "248069"))
 _EOS_ID = int(os.environ.get("HIBANA_THINK_EOS_ID", "248046"))
@@ -49,7 +51,7 @@ _LOG = os.environ.get("HIBANA_THINK_GUARD_LOG", "1") != "0"
 #   [0 .. t_start]:         0.0 (100% bit-exact, zero KL delta, normal tasks untouched)
 #   [t_start .. t_mid]:     0.0 -> _SOFT_BIAS_MAX (gentle paragraph-boundary nudge)
 #   [t_mid .. t_firm]:      _SOFT_BIAS_MAX -> _SOFT_FIRM_BIAS (ensures clean natural close before budget cap)
-_SOFT_BIAS_MAX = float(os.environ.get("HIBANA_THINK_SOFT_BIAS", "0.0") or "0.0")
+_SOFT_BIAS_MAX = float(os.environ.get("HIBANA_THINK_SOFT_BIAS", "0.0") or "0.0") if fork.fast() else 0.0
 _SOFT_FIRM_BIAS = float(os.environ.get("HIBANA_THINK_SOFT_FIRM_BIAS", "16.0") or "16.0")
 _SOFT_START_ABS = int(os.environ.get("HIBANA_THINK_SOFT_START", "3584") or "3584")
 _SOFT_END_ABS = int(os.environ.get("HIBANA_THINK_SOFT_END", "8192") or "8192")

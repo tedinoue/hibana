@@ -779,8 +779,9 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
-        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0")
-        if _warm_chunk >= 2048 and self.max_context >= _warm_chunk + 64:
+        from hibana import fork
+        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0") if fork.fast() else 0
+        if _warm_chunk >= 2048 and getattr(self, "max_context", 0) >= _warm_chunk + 64:
             self.flush_cache()
             for _wc in (2048, _warm_chunk) if _warm_chunk > 2048 else (_warm_chunk,):
                 _w = self.admit(random_ids(_wc, 19 + (_wc // 1024), *text), params)

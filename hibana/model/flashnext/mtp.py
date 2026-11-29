@@ -237,16 +237,21 @@ class FlashNextMtpHead(MtpLayer):
 
     def _moe(self, x: torch.Tensor) -> torch.Tensor:
         from hibana.kernels import flashnext_fused as fk
+        from hibana import fork
         ids, weights = fk.route_topk(x @ self.router.T, self.topk)
-        shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL)
+        shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL) if fork.fast() else None  # recipe 0004's order
         if self.w3_experts is not None:
             from hibana.kernels import w3_moe
             routed = w3_moe.w3_moe(self.w3_experts, x, ids, weights)
+            if shared is None:
+                shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL)
             return fk.moe_combine(routed, shared, x, self.shared_gate.reshape(-1))
         flat = ids.reshape(-1)
         # routed row r reads input row r // topk; the down projection applies silu_mul to its [gate | up] rows itself
         gu = fk.expert_gemv_fused(self.gate_up, self.gate_up_scale, x, flat, x_div=self.topk)  # [M*topk, 2I]
         y = fk.expert_gemv_fused(self.down, self.down_scale, gu, flat, act=fk.ACT_SILU_MUL)  # [M*topk, H]
+        if shared is None:  # upstream (standard): the shared expert after the routed ones
+            shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL)
         return fk.moe_combine_routed(y, weights, shared, x, self.shared_gate.reshape(-1))
 
     def _attention_input(self, u: torch.Tensor) -> torch.Tensor:

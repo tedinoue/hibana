@@ -20,6 +20,8 @@ nibbles), and Q and the output with them.
 from __future__ import annotations
 
 import torch
+
+from hibana import fork
 import triton
 import triton.language as tl
 
@@ -272,6 +274,7 @@ def _sparse_gqa_merge_kernel(
 
 
 _SPLITK_WS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_SPLITK_ROWS = 16  # HIBANA_FORK=fast: split-K for calls of up to this many rows (recipe 0004)
 
 
 def _splitk_ws(device: torch.device, heads: int, dim: int, splits: int = 8, max_rows: int = 16):
@@ -316,9 +319,9 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
             HEAD_DIM=dim, num_warps=warps, num_stages=stages,
         )
         return out
-    if 1 <= rows <= 16 and pages.shape[-1] >= 256:
+    if fork.fast() and 1 <= rows <= _SPLITK_ROWS and pages.shape[-1] >= 256:  # upstream (standard): no split-K path
         num_splits = 8
-        part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, 16)
+        part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, _SPLITK_ROWS)
         _sparse_gqa_splitk_kernel[(num_splits, rows * kv_heads)](
             q, k_pool, v_pool, part_o, part_lse, pages, counts, scale, pages.shape[-1],
             q.stride(0), q.stride(1), q.stride(2),

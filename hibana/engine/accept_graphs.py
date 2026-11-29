@@ -32,6 +32,8 @@ the round takes the host path.
 
 from __future__ import annotations
 
+from hibana import fork
+
 from hibana.engine.think_guard import (
     _CLOSE_ID as _TG_CLOSE_ID,
     apply_think_guard as _apply_think_guard,
@@ -134,8 +136,9 @@ class AcceptGraphs:
         vst = self.vg._st[b]
         s = self.s
         logits = vst["logits"][:b * s].view(b, s, -1)
-        with torch.inference_mode():
-            logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
+        if fork.fast():  # recipe 0004's </think> bias; upstream (standard) has none
+            with torch.inference_mode():
+                logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
         values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
         y = st["y"]
         accepted, correction, flags, fit = verify_candidates(values, index, y, st["params"], st["rng"], st["q"], st["support"])
@@ -224,11 +227,12 @@ class AcceptGraphs:
                 hr[i, 0], hr[i, 1] = r.rng_seed, o
             st["params"].copy_(hp, non_blocking=True)
             st["rng"].copy_(hr, non_blocking=True)
-            hb = st["host_think_bias"]
-            hb.zero_()
-            for i, r in enumerate(reqs):
-                hb[i, 0] = _think_close_bias(r)
-            st["think_bias"].copy_(hb, non_blocking=True)
+            if fork.fast():
+                hb = st["host_think_bias"]
+                hb.zero_()
+                for i, r in enumerate(reqs):
+                    hb[i, 0] = _think_close_bias(r)
+                st["think_bias"].copy_(hb, non_blocking=True)
             st["y"][:b].copy_(y[:, :k])
             if size > b:
                 st["y"][b:].zero_()
