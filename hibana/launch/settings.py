@@ -420,6 +420,23 @@ class Settings:
                    HIBANA_RESULTS=str(self.results), HIBANA_MAX_CONTEXT=str(self.max_context))
         if self.target == "flashnext":
             env["HIBANA_FLASHNEXT_CACHE"] = str(self.model_cache)
+            from hibana import fork
+            if fork.fast() and self.profile == "fast" and env.get("HIBANA_PROPOSER") == "mtp":
+                # HIBANA_FORK=fast: recipe 0004's speed settings (its tools/serve.sh TUNING=v1.1), values already set
+                # win. Only the speed parts: the fused hyper-connection mix up to 16 rows, the distilled MTP head with
+                # its 3-bit experts and draft vocabulary, and the draft-step cost the recipe measured for that head.
+                # Left at upstream's values: acceptance, expert budget and routing, KV/SSM formats, the think guard.
+                env.setdefault("HIBANA_HYPER_MIX_CUDA", "16")
+                body, experts = self.w3_root / "mtp-t35-overlap-body.pt", self.w3_root / "mtp-t35-overlap-w3exp.pt"
+                if body.is_file() and experts.is_file():
+                    env.setdefault("HIBANA_MTP_WEIGHTS", str(body))
+                    env.setdefault("HIBANA_MTP_W3_EXPERTS", "1")
+                    env.setdefault("HIBANA_MTP_W3_EXPERTS_PATH", str(experts))
+                    env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
+                    if "HIBANA_SPEC_STEP_COST" not in os.environ:  # the profile's 0.14 is for the stock head
+                        env["HIBANA_SPEC_STEP_COST"] = "0.055"
+                else:
+                    self.warnings.append(f"HIBANA_FORK=fast: no distilled MTP head in {self.w3_root}; the stock head drafts")
         if w3_checkpoint is not None:
             env["HIBANA_W3_CHECKPOINT"] = str(w3_checkpoint)
         elif env.get("HIBANA_W3_DECODE") == "1" and TARGET_SETTINGS[self.target].get("w3_calibrated_only"):
