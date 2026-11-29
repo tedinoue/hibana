@@ -489,7 +489,7 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     graph-capturable."""
     r, e = logits.shape
     from hibana import fork
-    fast = fork.fast()  # recipe 0004's route settings; upstream (standard) reads none of them
+    fast = fork.arith()  # recipe 0004's route settings; upstream (standard) reads none of them
     cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES) if fast else ROUTE_CANDIDATES
     parseval = fast and os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
     beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0") if fast else 0.0

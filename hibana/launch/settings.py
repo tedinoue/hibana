@@ -421,14 +421,15 @@ class Settings:
         if self.target == "flashnext":
             env["HIBANA_FLASHNEXT_CACHE"] = str(self.model_cache)
             from hibana import fork
-            if fork.fast() and self.profile == "fast" and env.get("HIBANA_PROPOSER") == "mtp":
-                # HIBANA_FORK=fast: recipe 0004's speed settings (its tools/serve.sh TUNING=v1.1), values already set
-                # win. Only the speed parts: the fused hyper-connection mix up to 16 rows, the distilled MTP head with
-                # its 3-bit experts and draft vocabulary, and the draft-step cost the recipe measured for that head.
-                # Left at upstream's values: acceptance, expert budget and routing, KV/SSM formats, the think guard.
-                env.setdefault("HIBANA_HYPER_MIX_CUDA", "16")
-                # recipe 0005 (v1.2.0): target-guided long-context draft attention, from 65,536 tokens (its tuning
-                # values are the config defaults; upstream's fast profile already sets QSA_PREFILL_BACKEND=auto).
+            if fork.mode() == "on":
+                # the engine's fork.py derives the same from HIBANA_PROFILE; set it here so no inherited value can differ
+                env["HIBANA_FORK_ARITH"] = "1" if self.profile in ("fast", "throughput") else "0"
+            if fork.mode() == "on" and env.get("HIBANA_PROPOSER") == "mtp":
+                # HIBANA_FORK=on, every profile, the DRAFT-SIDE group (values already set win): the distilled MTP head
+                # with its 3-bit experts and draft vocabulary (recipe 0004's TUNING=v1.1), and recipe 0005's
+                # target-guided long-context draft attention from 65,536 tokens (its tuning values are the config
+                # defaults; upstream's fast profile already sets QSA_PREFILL_BACKEND=auto). Left at upstream's values:
+                # acceptance, expert budget and routing, KV/SSM formats, the think guard, the profile's draft depth.
                 env.setdefault("HIBANA_MTP_QSA_GUIDE", "1")
                 body, experts = self.w3_root / "mtp-t35-overlap-body.pt", self.w3_root / "mtp-t35-overlap-w3exp.pt"
                 if body.is_file() and experts.is_file():
@@ -436,10 +437,15 @@ class Settings:
                     env.setdefault("HIBANA_MTP_W3_EXPERTS", "1")
                     env.setdefault("HIBANA_MTP_W3_EXPERTS_PATH", str(experts))
                     env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
-                    if "HIBANA_SPEC_STEP_COST" not in os.environ:  # the profile's 0.14 is for the stock head
+                    # adaptive depth only where the profile already uses it (fast's 0.14 is for the stock head);
+                    # a profile with fixed depth (exact) keeps it
+                    if env.get("HIBANA_SPEC_STEP_COST") and "HIBANA_SPEC_STEP_COST" not in os.environ:
                         env["HIBANA_SPEC_STEP_COST"] = "0.055"
                 else:
-                    self.warnings.append(f"HIBANA_FORK=fast: no distilled MTP head in {self.w3_root}; the stock head drafts")
+                    self.warnings.append(f"HIBANA_FORK=on: no distilled MTP head in {self.w3_root}; the stock head drafts")
+                if self.profile in ("fast", "throughput"):
+                    # the MAIN-MODEL ARITHMETIC group: recipe 0004's fused hyper-connection mix up to 16 rows
+                    env.setdefault("HIBANA_HYPER_MIX_CUDA", "16")
         if w3_checkpoint is not None:
             env["HIBANA_W3_CHECKPOINT"] = str(w3_checkpoint)
         elif env.get("HIBANA_W3_DECODE") == "1" and TARGET_SETTINGS[self.target].get("w3_calibrated_only"):

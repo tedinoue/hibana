@@ -28,16 +28,26 @@ from hibana.launch.guard import floor_kib
 
 
 def fork_mode(env: Mapping[str, str] | None = None) -> str:
-    """HIBANA_FORK: "standard" (default, upstream's behavior) or "fast" (hibana/fork.py)."""
-    mode = ((os.environ if env is None else env).get("HIBANA_FORK", "standard").strip().lower() or "standard")
-    if mode not in ("standard", "fast"):
-        raise ValueError(f"HIBANA_FORK must be standard or fast, got {mode!r}")
+    """HIBANA_FORK: "on" (default) or "off" (upstream's behavior, for A/B arms only; hibana/fork.py)."""
+    mode = ((os.environ if env is None else env).get("HIBANA_FORK", "on").strip().lower() or "on")
+    if mode not in ("on", "off"):
+        raise ValueError(f"HIBANA_FORK must be on or off, got {mode!r}")
     return mode
 
 
-def publish_fork_mode(mode: str) -> None:
-    """The normalized mode back into the environment, for the CUDA extensions (w3_gemm.cu reads HIBANA_FORK once)."""
-    os.environ["HIBANA_FORK"] = mode
+def fork_groups(env: Mapping[str, str] | None = None) -> tuple[bool, bool]:
+    """(draft, arith) for this process: with HIBANA_FORK=on the draft-side group runs in every profile and the
+    main-model arithmetic group under the fast and throughput profiles (HIBANA_PROFILE, which the launcher sets)."""
+    e = os.environ if env is None else env
+    if fork_mode(e) == "off":
+        return False, False
+    return True, (e.get("HIBANA_PROFILE", "fast").strip().lower() or "fast") in ("fast", "throughput")
+
+
+def publish_fork_mode(arith: bool) -> None:
+    """The arithmetic group's switch into the environment, for the CUDA extensions (w3_gemm.cu reads
+    HIBANA_FORK_ARITH once)."""
+    os.environ["HIBANA_FORK_ARITH"] = "1" if arith else "0"
 
 
 def _flag(env: Mapping[str, str], name: str, default: bool = False) -> bool:

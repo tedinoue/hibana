@@ -669,10 +669,10 @@ constexpr int kWide = 112;
 constexpr int kPlanExp = 1, kPlanStart = kPlanExp + kE, kPlanWords = kPlanStart + kE + 1;
 constexpr int kGridY = 64;  // gemm_kernel grid rows for calls of more than 16 rows (blocks stride over the experts)
 
-// HIBANA_FORK=fast (hibana/fork.py writes the normalized mode before any extension loads): the recipe's decode
+// the fork's arithmetic group (hibana/fork.py writes HIBANA_FORK_ARITH before any extension loads): the recipe's decode
 // kernel and PDL for gated shapes, and the strided expert grid; standard launches what upstream launches.
 static bool fork_fast() {
-  static const bool fast = [] { const char* m = std::getenv("HIBANA_FORK"); return m != nullptr && std::strcmp(m, "fast") == 0; }();
+  static const bool fast = [] { const char* m = std::getenv("HIBANA_FORK_ARITH"); return m != nullptr && std::strcmp(m, "1") == 0; }();
   return fast;
 }
 // Wide calls (`Params::work`): plan word kPlanWords holds W, and work[2 w], work[2 w + 1] the distinct slot and the

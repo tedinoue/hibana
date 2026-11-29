@@ -274,7 +274,7 @@ def _sparse_gqa_merge_kernel(
 
 
 _SPLITK_WS: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
-_SPLITK_ROWS = 48  # HIBANA_FORK=fast: split-K up to this many rows (recipe 0004: 16; 2 splits x1.30/1.23/1.04 at 24/32/48, x1.00 at 64)
+_SPLITK_ROWS = 48  # the fork's arithmetic group: split-K up to this many rows (recipe 0004: 16; 2 splits x1.30/1.23/1.04 at 24/32/48, x1.00 at 64)
 
 
 def _splitk_ws(device: torch.device, heads: int, dim: int, splits: int = 8, max_rows: int = 16):
@@ -319,7 +319,7 @@ def sparse_attention(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.Tensor
             HEAD_DIM=dim, num_warps=warps, num_stages=stages,
         )
         return out
-    if fork.fast() and 1 <= rows <= _SPLITK_ROWS and pages.shape[-1] >= 256:  # upstream (standard): no split-K path
+    if fork.arith() and 1 <= rows <= _SPLITK_ROWS and pages.shape[-1] >= 256:  # upstream (standard): no split-K path
         num_splits = 8 if rows <= 16 else 2  # measured on GB10 (Flash-Next 24/2 heads, 2048 selected): 2 wins at 17-48
         part_o, part_lse = _splitk_ws(q.device, heads, dim, num_splits, _SPLITK_ROWS)
         _sparse_gqa_splitk_kernel[(num_splits, rows * kv_heads)](

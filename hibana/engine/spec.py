@@ -35,8 +35,8 @@ _PINNED_DTOH_CACHE: dict = {}
 
 
 def _tolist(t: torch.Tensor) -> list:
-    """Recipe 0004's pinned download under HIBANA_FORK=fast; upstream's .tolist() otherwise."""
-    return _pinned_tolist(t) if fork.fast() else t.tolist()
+    """Recipe 0004's pinned download in the fork's arithmetic group; upstream's .tolist() otherwise."""
+    return _pinned_tolist(t) if fork.arith() else t.tolist()
 
 from hibana.engine.context import ForwardContext
 from hibana.engine.request import Request
@@ -683,7 +683,7 @@ class SpecDecoder:
             # laws wider than the candidates, verify row by row (`verify_rows`).
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
-            if think_bias and fork.fast():  # host path: add the </think> bias unless the device decision graph already did
+            if think_bias and fork.arith():  # host path: add the </think> bias unless the device decision graph already did
                 with torch.inference_mode():
                     for _i, _req in enumerate(reqs):
                         _tb = _think_close_bias(_req)

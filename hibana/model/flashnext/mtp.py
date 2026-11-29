@@ -239,7 +239,7 @@ class FlashNextMtpHead(MtpLayer):
         from hibana.kernels import flashnext_fused as fk
         from hibana import fork
         ids, weights = fk.route_topk(x @ self.router.T, self.topk)
-        shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL) if fork.fast() else None  # recipe 0004's order
+        shared = self.shared_down(self.shared_gate_up(x), act=fk.ACT_SILU_MUL) if fork.draft() else None  # recipe 0004's order (the draft model)
         if self.w3_experts is not None:
             from hibana.kernels import w3_moe
             routed = w3_moe.w3_moe(self.w3_experts, x, ids, weights)

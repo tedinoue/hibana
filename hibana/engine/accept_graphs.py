@@ -136,7 +136,7 @@ class AcceptGraphs:
         vst = self.vg._st[b]
         s = self.s
         logits = vst["logits"][:b * s].view(b, s, -1)
-        if fork.fast():  # recipe 0004's </think> bias; upstream (standard) has none
+        if fork.arith():  # recipe 0004's </think> bias; upstream (standard) has none
             with torch.inference_mode():
                 logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
         values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
@@ -227,7 +227,7 @@ class AcceptGraphs:
                 hr[i, 0], hr[i, 1] = r.rng_seed, o
             st["params"].copy_(hp, non_blocking=True)
             st["rng"].copy_(hr, non_blocking=True)
-            if fork.fast():
+            if fork.arith():
                 hb = st["host_think_bias"]
                 hb.zero_()
                 for i, r in enumerate(reqs):

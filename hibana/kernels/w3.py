@@ -270,14 +270,14 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
 }
-# recipe 0004: Flash-Next trunk decode/verify shape tuned on GB10 (48 SMs); HIBANA_FORK=fast only
+# recipe 0004: Flash-Next trunk decode/verify shape tuned on GB10 (48 SMs); the fork's arithmetic group only
 FAST_SPLITS: dict[tuple[int, int, int], int] = {(13312, 2560, 16): 4}
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 
 
 def splits_for(n: int, k: int, m: int = 16) -> int:
     rows = 16 if m <= 16 else 32 if m <= 32 else 64
-    if fork.fast() and (n, k, rows) in FAST_SPLITS:
+    if fork.arith() and (n, k, rows) in FAST_SPLITS:
         return FAST_SPLITS[(n, k, rows)]
     if (n, k, rows) in SPLITS:
         return SPLITS[(n, k, rows)]

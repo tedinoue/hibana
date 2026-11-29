@@ -175,15 +175,15 @@ class MoeLayer:
         )
         return routed[0] if isinstance(routed, (list, tuple)) else routed  # flashinfer 0.6 returns [output]
 
-    _side: dict = {}  # HIBANA_FORK=fast: one side stream per device for the shared expert
+    _side: dict = {}  # arithmetic group (HIBANA_FORK=on, fast/throughput): one side stream per device for the shared expert
 
     def _shared(self, x: torch.Tensor):
-        """Starts the shared expert and returns finish() -> its output. Upstream (HIBANA_FORK=standard) computes it in
-        finish(), after the routed experts, as before. HIBANA_FORK=fast launches it now on a side stream so it overlaps
+        """Starts the shared expert and returns finish() -> its output. Upstream (HIBANA_FORK=off, or the exact profile) computes it in
+        finish(), after the routed experts, as before. The arithmetic group launches it now on a side stream so it overlaps
         the routed experts; finish() joins the side stream (captured into the same graph: the side stream forks from
         and joins the current one, so the bits are unchanged)."""
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL
-        if not (fork.fast() and x.is_cuda):
+        if not (fork.arith() and x.is_cuda):
             return lambda: self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
         cur = torch.cuda.current_stream(x.device)
         side = self._side.get(x.device)
