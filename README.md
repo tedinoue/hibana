@@ -172,7 +172,9 @@ The two profiles are within noise overall, in English and outside English. Chine
 they clearly differ (p 0.002), and there `--fast` scores higher. `--exact` answers run longer (373 tokens against
 343 on average), and 13 of the 15 Chinese problems that only `--fast` solved, and all 22 such Telugu problems, were
 `--exact` answers cut off at the 768-token limit. So those gaps measure answer length under a tight limit rather
-than reasoning.
+than reasoning. The limit cuts off more `--exact` answers overall (228 against 195; more in Telugu, Chinese and
+French, fewer in Bengali), so it tilts the totals slightly toward `--fast`. A run with a higher limit would give
+the cleaner comparison.
 
 ## Non-English text
 
