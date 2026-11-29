@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 
+from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.attention import Attention
 from hibana.model.flashnext.indexer import FlashNextIndexer
@@ -15,6 +16,18 @@ from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.norm import GemmaRMSNorm
 from hibana.weights.sharding import REPLICATED, ROW_PARALLEL, ColumnParallel
 
+
+
+QSA_GUIDE = {}
+
+
+def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
+    cfg = current()
+    if selected is not None and steps and cfg.mtp_qsa_guide and layer_id == cfg.qsa_guide_layer:
+        rows = int(selected[0].shape[0])
+        if (rows, steps) not in QSA_GUIDE:
+            print(f"qsa guide stash layer {layer_id} rows {rows} steps {steps}", flush=True)
+        QSA_GUIDE[rows, steps] = selected
 
 class FlashNextAttention(Attention):
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, rope, ragged: ops.RaggedAttention, target, precision: str,
@@ -53,12 +66,14 @@ class FlashNextAttention(Attention):
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
             selected = self.indexer.replay(x, ctx, token_pages)
+            stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
             if selected is None:  # every row inside the budget: dense attention
                 return super().forward(x, ctx, x_q)
             q, k, v, gate = self._qkv(x, ctx.rope)
             return self._sparse(q, k, v, gate, selected, ctx, token_pages)
         q, k, v, gate = self._qkv(x, ctx.rope)
         selected = self.indexer.run(x, ctx, token_pages)
+        stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
         if selected is None:  # every row sees at most the budget: the dense path is exact
             if ctx.mode == "decode":
                 ctx.kv_pool.write(self.layer_id, token_pages, k, v)
