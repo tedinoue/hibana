@@ -665,6 +665,7 @@ struct NemotronShape {
 constexpr int kWide = 112;
 // plan words: D, the expert of each slot, the slot starts (D + 1 of them)
 constexpr int kPlanExp = 1, kPlanStart = kPlanExp + kE, kPlanWords = kPlanStart + kE + 1;
+constexpr int kGridY = 64;  // gemm_kernel grid rows for calls of more than 16 rows (blocks stride over the experts)
 // Wide calls (`Params::work`): plan word kPlanWords holds W, and work[2 w], work[2 w + 1] the distinct slot and the
 // first pair of the w-th pass (kWide pairs at most), the passes of a slot adjacent and the slots in ascending order.
 constexpr int kPlanWork = kPlanWords;
@@ -1269,22 +1270,29 @@ __global__ void __launch_bounds__(NW * 32) gemm_decode_nw(const Params p) {
 
 template <class S, bool FC1, int MTMAX>
 __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
-  const int d = blockIdx.y;
   if (FC1 || MTMAX > 1) grid_wait();  // the plan (prep); a decode fc2 reads it under fc1's tail: prep completed first
-  if (d >= __ldg(p.plan)) return;
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
   __shared__ float hsm[FC1 && S::GATED ? MTMAX * 16 : 1][kPass + 1];
   if constexpr (MTMAX == 1) {
+    const int d = blockIdx.y;
+    if (d >= __ldg(p.plan)) return;
+    const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
     pass<S, FC1, 1, false, kPass>(p, hsm, nullptr, e, p.order + s0, n);
   } else {
+    // The grid has kGridY rows, not one per possible pair: each block strides over the distinct experts the plan
+    // lists, so a call whose pairs share few experts launches no blocks that only wait and exit.
     __shared__ Staged<kPass> st;
-    for (int base = 0; base < n; base += kPass) {
-      const int rows = min(kPass, n - base);
-      const int* list = p.order + s0 + base;
-      if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
-      else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+    const int nd = __ldg(p.plan);
+    for (int d = blockIdx.y; d < nd; d += gridDim.y) {
+      if (d != static_cast<int>(blockIdx.y)) __syncthreads();  // the previous expert's passes are done with hsm and st
+      const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+      for (int base = 0; base < n; base += kPass) {
+        const int rows = min(kPass, n - base);
+        const int* list = p.order + s0 + base;
+        if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
+        else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+      }
     }
   }
 }
@@ -1410,8 +1418,9 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
     gemm_pass_kernel<S, true><<<dim3(kN1 / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
     gemm_pass_kernel<S, false><<<dim3(kH / kBlockRows, work_cap), kWarps * 32, 0, stream>>>(p);
   } else {
-    gemm_kernel<S, true, 4><<<dim3(kN1 / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
-    gemm_kernel<S, false, 4><<<dim3(kH / kBlockRows, slots), kWarps * 32, 0, stream>>>(p);
+    const int gy = std::min(slots, kGridY);
+    gemm_kernel<S, true, 4><<<dim3(kN1 / kBlockRows, gy), kWarps * 32, 0, stream>>>(p);
+    gemm_kernel<S, false, 4><<<dim3(kH / kBlockRows, gy), kWarps * 32, 0, stream>>>(p);
   }
   if (pairs) {  // the caller sums them (flashnext_fused.moe_combine_pairs: this combine's arithmetic, fused with the next step)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
