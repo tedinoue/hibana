@@ -1,3 +1,181 @@
+# Hibana for Qwen3.8 Flash Next on one DGX Spark: a speed fork
+
+This is a fork of [Hibana](https://github.com/sharar-project/hibana) (upstream `main` at `dc188cf`) for
+`flashnext` on a single DGX Spark. It carries the community recipe's speed work into the engine itself, behind
+one switch, and checks every change with upstream's own quality gate.
+
+- **Fast profile (`--fast`, the default):** 197 tok/s for one request, against 145 on upstream Hibana, and
+  about 2.3–2.6× the fastest of six other Spark engines on a public benchmark (below). Quality on that
+  benchmark sits inside the spread of those six engines.
+- **Exact profile (`--exact`):** output distribution identical to upstream's exact. About 5% faster in English,
+  slower in other languages (see [Non-English text](#non-english-text)).
+- **`HIBANA_FORK=off`:** upstream Hibana's behavior, for A/B comparison.
+
+> Measurements in this README were taken on one DGX Spark (GB10, 121 GB) with the pinned checkpoint
+> `RadixArk/Qwen3.8-Flash-Next-NVFP4@7b719225`. In `--fast` the engine also loads its calibrated 3-bit copies
+> (`flashnext-5c4c62a62853`).
+
+## Credits
+
+Most of the speed comes from work by others, which this fork carries in:
+
+- **[Preston Logan](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast)** made
+  the recipe this fork is built from. It contributes:
+  - patch 0004, the v1.1 speed stack (kernels, 3-bit GEMM geometry, warmup and the fused hyper-connection mix)
+  - the distilled MTP draft head, with its 3-bit draft experts and 98,304-token draft vocabulary
+  - patch 0005, target-guided long-context draft attention
+  - patch 0006, which fixes a turn ending early when the model quotes `</think>`
+- **[Peter Dedene](https://github.com/dedene/Hibana-Qwen3.8-Flash-Next-DGX-Spark)** wrote the original Hibana
+  recipe, with its Docker setup, the tool-call argument fix and the first benchmarks, and Preston's work builds
+  on it.
+- **Hibana** itself, the engine, its 3-bit copies, `tools/h2h_pr.py` and `tools/lossy_gate.py`, is
+  [sharar-project/hibana](https://github.com/sharar-project/hibana).
+
+This fork's own changes are:
+- the one switch and its two groups, so that `off` reproduces upstream
+- depth inheritance for batch sizes the profile doesn't name (batch 6)
+- a strided expert grid and a side stream for the shared expert
+- the measurements below
+
+On upstream's head-to-head these kernel changes measure between neutral and +4%. The large gains are Preston's.
+
+## What runs where
+
+`HIBANA_FORK=on` (the default) turns on two groups of changes. The served profile decides which ones run.
+
+| Group | `--exact` | `--fast` / `--throughput` |
+|---|:-:|:-:|
+| **Draft side:** distilled head + 3-bit draft experts, 98,304-token draft shortlist, guided long-context drafting (0005), depth inheritance, `</think>` fix (0006) | ✓ | ✓ |
+| **Main-model arithmetic:** patch 0004's kernels and settings, expert-grid stride, shared-expert side stream, fused hyper-connection mix | — | ✓ |
+
+Under `--exact` the draft side can change only speed. Acceptance stays exact, so the output distribution is
+upstream's (verified below).
+
+The distilled draft head is two files from Preston's Hugging Face repo, about 1.2 GB. Put them in
+`$HIBANA_RESULTS/w3-checkpoints/`. Without them the fork logs a warning and drafts with the stock head.
+
+```bash
+mkdir -p "$HIBANA_RESULTS/w3-checkpoints"
+hf download prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head \
+  mtp-t35-overlap-body.pt mtp-t35-overlap-w3exp.pt --local-dir "$HIBANA_RESULTS/w3-checkpoints"
+```
+
+```bash
+hibana serve flashnext            # fast (default)
+hibana serve flashnext --exact    # exact acceptance, no lossy weight copies
+HIBANA_FORK=off hibana serve flashnext --fast   # upstream behavior, for comparison
+```
+
+## Speed
+
+### Upstream's own head-to-head (`tools/h2h_pr.py`)
+
+Greedy, thinking off, upstream's workloads, `--max-batch 6` on both arms. Fast was measured on `16f4e57`, exact
+on `57fea02`; the served code of both matches the current head.
+
+| tok/s | 1 request | 4 requests | 6 requests |
+|---|---:|---:|---:|
+| upstream `--fast` | 145.3 | 288.1 | 351.0 |
+| **fork `--fast`** | **197.3** | **326.2** | **387.8** |
+| upstream `--exact` | 68.6 | 113.9 | 140.6 |
+| **fork `--exact`** | **72.0** | **120.3** | **143.1** |
+
+For reference, the same harness at 1 request gave:
+- Preston's recipe image as shipped (v1.2.0, which also serves images and sets its own tuning): 176.6 tok/s
+- upstream with patch 0004 alone: 191.7
+
+The fork's 197.3 is within noise of the second, so its extra kernel work adds little at this batch size.
+
+### Fortunato's public benchmark (`llm_context_benchmarks`)
+
+[Alfonso Fortunato's comparison](https://github.com/devopsfortunato/Qwen3.8-Flash-Next-FP4-Local-DGX-Spark)
+of six ways to serve Flash Next on one Spark used the following method, which we followed exactly:
+- [`llm_context_benchmarks`](https://github.com/ivanfioravanti/llm_context_benchmarks) `af6d8a4`
+- prose (a summary of a long passage) and code (continue the file) prompts at 0.5k, 8k, 32k and 128k tokens
+- 512 output tokens, temperature 0, thinking off, cold prefill
+- the mean of 2 runs at each size, then the median over the four sizes
+
+His engines ran NVIDIA's `Qwen3.8-Flash-Next-FP4-Local` checkpoint; ours runs the RadixArk NVFP4 checkpoint with
+its 3-bit copies.
+
+| One request, tok/s | Fork `--fast` | Fork `--exact` | Best of his six engines |
+|---|---:|---:|---:|
+| Decode, prose (median over sizes) | **108.5** | 51.9 | 46.7 |
+| Decode, code (median over sizes) | **178.0** | 64.6 | 67.2 |
+| Prefill, prose | **3,168** | 3,052 | 2,328 |
+| Prefill, code | **3,261** | 3,239 | 2,366 |
+| First token, cold 128K prompt | **37–40 s** | 38–41 s | 56–65 s |
+
+Decode at each size (mean of 2 runs), 0.5k / 8k / 32k / 128k:
+- `--fast`: prose 164 / 110 / 107 / 99, code 163 / 193 / 197 / 159
+- `--exact`: prose 59 / 53 / 51 / 48, code 71 / 65 / 64 / 59
+
+## Quality
+
+### Upstream's lossy gate (`tools/lossy_gate.py --through screen`), fork on vs off, same profile
+
+| | `--exact` pair | `--fast` pair |
+|---|---|---|
+| Output distribution (KL, top-token agreement vs a self-noise floor) | within floor in all 6 domains; agreement 99.2% (floor 96.1%) | within floor in all 6 domains; agreement 99.3% (floor 97.5%) |
+| Task battery (GSM8K 300, HumanEval 164, MGSM 264), paired | −0.5 pts [−2.2, +1.1], p 0.62 | +0.7 pts [−1.2, +2.5], p 0.56 |
+| Long-context needles (16K, 64K) | 6/6 | 6/6 |
+| Decode speed, batch 1, 28 prompts | ×0.955 [0.879, 1.025] | **×1.107 [1.009, 1.200]** |
+
+The gate's verdict words were *exact* for the fast pair, meaning no measurable change from upstream's `--fast`.
+For the exact pair they were *rejected*, which here means only "no speed gain to justify a lossy change". The
+exact pair has no quality loss.
+
+### Fortunato's quality benchmarks
+
+The same pins and settings as his table: [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench)
+`42a100b` (97 scenarios, hard mode, seed 42, two runs) and [`sixcat-eval`](https://github.com/vcruz305/sixcat-eval)
+v0.8.3 (`--policy strict --full`, 884 items).
+
+| | Fork `--fast` | Fork `--exact` | His six engines |
+|---|---:|---:|---:|
+| tool-eval-bench, two runs | 87 · 86 | 91 · 90 | 85·88 to 89·90 |
+| sixcat-eval overall | 90.9 | 90.5 | 89.8–92.1 |
+
+| sixcat by category | knowledge | math | truth | instruct | code | tools |
+|---|---:|---:|---:|---:|---:|---:|
+| `--fast` | 88.2 | 96.0 | 92.0 | 84.0 | 95.1 | 90.0 |
+| `--exact` | 89.2 | 96.0 | 89.0 | 88.0 | 95.7 | 85.0 |
+
+Some answers ran into sixcat's strict length caps and score as wrong: five in `--fast`'s instruct, and a few in
+`--exact`'s math, instruct and code. One `--exact` multiple-choice answer hit the cap and crashed sixcat's scorer,
+so 883 of 884 items scored. Counted as wrong, it leaves the overall at 90.5.
+
+Both profiles sit inside the spread of his six engines. On tool-eval, `--exact` is at the top of it and `--fast`
+is about 4 points lower in both runs. That is within this benchmark's run-to-run noise (up to 4 points between two
+runs of one setup), so it may or may not be a real cost of the 3-bit weights. On sixcat the two profiles are within
+half a point.
+
+A full MGSM run (250 problems per language, fast against exact) is queued as an addendum.
+
+## Non-English text
+
+The 98,304-token draft shortlist was tuned on English, so other languages draft less well and decode more slowly.
+Against upstream on the gate's multilingual prompts, decode speed is ×0.73 in `--exact` and ×0.71 in `--fast`. Under
+`--exact` the shortlist changes only speed, never output. Under `--fast`, the relaxed acceptance means drafts can
+shift which tokens are kept, but the gate measured no quality change. For mostly non-English use, turn the
+shortlist off:
+
+```bash
+HIBANA_DRAFT_VOCAB=0 hibana serve flashnext
+```
+
+## Notes
+
+- **Not byte-reproducible across processes.** Greedy output can differ between two fresh processes at batch 4
+  and above, on upstream Hibana as well. Compare quality by paired task scores, not token identity.
+- **Weights are not hosted here.** The checkpoint and its 3-bit copies download through Hibana as upstream
+  pins them, under the license on the RadixArk card. The distilled draft head is Preston's
+  ([card](https://huggingface.co/prestonlogan/Qwen3.8-Flash-Next-MTP-Draft-Head)) under the Qwen Community License 1.0.
+
+---
+
+*Upstream Hibana's README follows.*
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hibana-logo-dark.svg">
