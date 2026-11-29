@@ -427,6 +427,9 @@ class Settings:
                 # its 3-bit experts and draft vocabulary, and the draft-step cost the recipe measured for that head.
                 # Left at upstream's values: acceptance, expert budget and routing, KV/SSM formats, the think guard.
                 env.setdefault("HIBANA_HYPER_MIX_CUDA", "16")
+                # recipe 0005 (v1.2.0): target-guided long-context draft attention, from 65,536 tokens (its tuning
+                # values are the config defaults; upstream's fast profile already sets QSA_PREFILL_BACKEND=auto).
+                env.setdefault("HIBANA_MTP_QSA_GUIDE", "1")
                 body, experts = self.w3_root / "mtp-t35-overlap-body.pt", self.w3_root / "mtp-t35-overlap-w3exp.pt"
                 if body.is_file() and experts.is_file():
                     env.setdefault("HIBANA_MTP_WEIGHTS", str(body))

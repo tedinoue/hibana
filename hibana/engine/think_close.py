@@ -34,7 +34,6 @@ def install(ex, tok) -> None:
     """Attach the ends-in-newline and fence-count tables plus a decode fn to the
     executor (`ex`). `tok` is the api SnapshotTokenizer."""
     global ACTIVE
-    ACTIVE = True
     vocab = tok._tok.get_vocab(with_added_tokens=True)
     size = max(vocab.values()) + 1
     table = torch.zeros(size, dtype=torch.bool)
@@ -65,6 +64,7 @@ def install(ex, tok) -> None:
     ex._think_bt = bt.to(ex.device)
     ex._think_dq = dq.to(ex.device)
     ex._think_decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+    ACTIVE = True  # last: an install that raised part-way leaves the text parser in charge
 
 
 _FENCE_HOST: list[int] = []  # "```" count per token id, set by install

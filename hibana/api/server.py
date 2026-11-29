@@ -883,7 +883,10 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         log(f"  context length {max_context} -> {pool_tokens}: HIBANA_KV_POOL_TOKENS fixes a smaller KV pool")
         max_context = pool_tokens
     ex = Executor(model, log=log, spec_config=spec_config, max_context=max_context, max_batch=max_batch, num_pages=pool_tokens)
-    if think_close.applies(tok):  # Qwen tokenizers only: id 248069 must be </think> (recipe 0006 port)
+    from hibana import fork
+    if not fork.fast():  # HIBANA_FORK=standard: upstream's reasoning parser (the </think> text), no mask
+        log("  think_close: off (HIBANA_FORK=standard)")
+    elif think_close.applies(tok):  # Qwen tokenizers only: id 248069 must be </think> (recipe 0006 port)
         think_close.install(ex, tok)
         log(f"  think_close: installed (</think> = id {think_close.CLOSE_ID})")
     else:
