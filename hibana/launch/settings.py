@@ -424,7 +424,9 @@ class Settings:
             if fork.fast() and self.profile == "fast" and env.get("HIBANA_PROPOSER") == "mtp":
                 # HIBANA_FORK=fast: recipe 0004's speed settings (its tools/serve.sh TUNING=v1.1), values already set
                 # win. Only the speed parts: the fused hyper-connection mix up to 16 rows, the distilled MTP head with
-                # its 3-bit experts and draft vocabulary, and the draft-step cost the recipe measured for that head.
+                # its 3-bit experts, and the draft-step cost the recipe measured for that head. Not the recipe's
+                # 98,304-row draft vocabulary: lossy gate 11-28, batch 1, decode x1.106 with it vs x1.140 without,
+                # multilingual x0.708 vs x1.088.
                 # Left at upstream's values: acceptance, expert budget and routing, KV/SSM formats, the think guard.
                 env.setdefault("HIBANA_HYPER_MIX_CUDA", "16")
                 body, experts = self.w3_root / "mtp-t35-overlap-body.pt", self.w3_root / "mtp-t35-overlap-w3exp.pt"
@@ -432,7 +434,6 @@ class Settings:
                     env.setdefault("HIBANA_MTP_WEIGHTS", str(body))
                     env.setdefault("HIBANA_MTP_W3_EXPERTS", "1")
                     env.setdefault("HIBANA_MTP_W3_EXPERTS_PATH", str(experts))
-                    env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
                     if "HIBANA_SPEC_STEP_COST" not in os.environ:  # the profile's 0.14 is for the stock head
                         env["HIBANA_SPEC_STEP_COST"] = "0.055"
                 else:
