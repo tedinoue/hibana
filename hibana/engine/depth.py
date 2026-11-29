@@ -16,6 +16,7 @@ from collections import Counter
 
 import torch
 
+from hibana import fork
 from hibana.engine import graph_set
 from hibana.kernels.w3 import MAX_ROWS
 
@@ -59,10 +60,13 @@ class BatchDepth:
 
 def parse_depths(text: str | None, sizes: tuple[int, ...], k: int) -> BatchDepth | None:
     """`HIBANA_SPEC_DEPTHS` as "BUCKET:DEPTH,..." (e.g. "8:1,16:0"); buckets not named verify the proposer's k.
+    With HIBANA_FORK=fast a bucket not named takes the depth of the largest named bucket below it (so batch 6 under
+    "2:7,4:6" verifies 6, not k); a bucket below every named one still verifies k.
     None when unset or when every bucket keeps k."""
     if not text:
         return None
     depths = dict.fromkeys(sizes, k)
+    named = set()
     for item in text.split(","):
         bucket, sep, depth = item.strip().partition(":")
         if not sep or not bucket.strip().isdigit() or not depth.strip().isdigit():
@@ -70,6 +74,12 @@ def parse_depths(text: str | None, sizes: tuple[int, ...], k: int) -> BatchDepth
         if int(bucket) not in depths:
             raise ValueError(f"HIBANA_SPEC_DEPTHS bucket {bucket} is not a captured batch size {sizes}")
         depths[int(bucket)] = int(depth)
+        named.add(int(bucket))
+    if fork.fast():
+        for b in sorted(depths):
+            below = [n for n in named if n < b]
+            if b not in named and below:
+                depths[b] = depths[max(below)]
     if all(d == k for d in depths.values()):
         return None
     return BatchDepth(depths, k)
