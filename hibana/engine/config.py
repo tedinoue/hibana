@@ -41,7 +41,9 @@ def fork_groups(env: Mapping[str, str] | None = None) -> tuple[bool, bool]:
     e = os.environ if env is None else env
     if fork_mode(e) == "off":
         return False, False
-    return True, (e.get("HIBANA_PROFILE", "fast").strip().lower() or "fast") in ("fast", "throughput")
+    # only an explicit fast or throughput profile; a process without one (unit tests, a bare engine) gets the
+    # draft-side group alone, like the engine's own conservative defaults
+    return True, e.get("HIBANA_PROFILE", "").strip().lower() in ("fast", "throughput")
 
 
 def publish_fork_mode(arith: bool) -> None:
