@@ -6,6 +6,7 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+from hibana.engine import think_close
 from hibana.engine.think_guard import (
     _CLOSE_ID as _TG_CLOSE_ID,
     apply_think_guard as _apply_think_guard,
@@ -478,9 +479,14 @@ class SpecDecoder:
         n = b * width
         y = batch.proposal.tokens
         logits, z_flat = st["logits"], st["argmax"][:n]  # logits packed: [rows, V]
-        if batch.sampled or any(r.grammar is not None for r in reqs):  # the rows they read, unpacked: [b * width, V]
-            logits = logits.index_select(0, st["unpack"][:n])
-            if self._constrain(batch, logits):
+        nl, decode = getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None)
+        think_active = nl is not None and any(think_close.think_open(r, decode) for r in reqs)
+        if batch.sampled or any(r.grammar is not None for r in reqs) or think_active:
+            logits = logits.index_select(0, st["unpack"][:n])  # the rows they read, unpacked: [b * width, V]
+            constrained = self._constrain(batch, logits)
+            prev = batch.tokens.index_select(0, st["unpack"][:n])
+            masked = think_close.verify(logits, reqs, batch.proposal.tokens, prev, nl, decode, fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
+            if (constrained or masked) and not batch.sampled:
                 z_flat = logits.argmax(-1)
             cells = self._cells(b, width, y.shape[1])
         norm = st["norm"][:n].view(b, width, -1).clone() if self.proposer.requirements.features.final_norm else None
@@ -504,7 +510,10 @@ class SpecDecoder:
                                                                batch.slots, batch.kv_pages, sampled=batch.sampled,
                                                                rope_positions=batch.rope_positions,
                                                                side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns), variant=variant)
-            if self._constrain(batch, logits) and not batch.sampled:
+            constrained = self._constrain(batch, logits)
+            think_masked = think_close.verify(logits, batch.requests, batch.proposal.tokens, batch.tokens,
+                                              getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None), fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
+            if (constrained or think_masked) and not batch.sampled:
                 # The masked argmax, written into the graph's own buffer: the device acceptance graph reads it there
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
@@ -627,6 +636,8 @@ class SpecDecoder:
         layers = {lid: value.view(b_sz, s_len, -1) for lid, value in out["features"].items()} if "features" in out else None
         logits = self.ex.model.logits(out["norm"])
         self._constrain(batch, logits)
+        think_close.verify(logits, batch.requests, batch.proposal.tokens, batch.tokens,
+                           getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None), fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
         z = logits.view(b_sz, s_len, -1) if batch.sampled else logits.argmax(-1).view(b_sz, s_len)
         relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                     self._cells(b_sz, s_len, k))

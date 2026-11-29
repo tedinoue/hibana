@@ -20,6 +20,7 @@ from hibana.engine.grammar import sample_masks
 from hibana.engine.media import Encoder, check as check_media, text_ids
 from hibana.engine.mrope import NO_IMAGES, RopeLayout
 from hibana.engine.sampling_rng import request_seed
+from hibana.engine import think_close
 from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams
 from hibana.cache.kv_pool import KV_DTYPE, KvPool
 from hibana.cache.ledger import Ledger, after_plan_bytes
@@ -716,6 +717,9 @@ class Executor:
         if finishing:
             logits = self.model.logits(out["norm"][[last_rows[i] for i in finishing]])
             done = [chunks[i][0] for i in finishing]
+            think_close.sample(logits, done, [r.prefill_ids[-1] for r in done],
+                               getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                               fence_par_flags=[think_close.fence_par(r) for r in done])
             tokens = self.sampler.sample(logits, [r.params for r in done], [r.generator for r in done],
                                          sample_masks(done, logits.shape[-1])).tolist()
         for req, n_new in chunks:
@@ -754,6 +758,9 @@ class Executor:
         token = None
         if end == n:
             logits = self.model.logits(out["norm"][-1:])
+            think_close.sample(logits, [req], [req.prefill_ids[-1]],
+                               getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                               fence_par_flags=[think_close.fence_par(req)])
             token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
             if self.spec is not None:
                 self.spec.start(req, token)
@@ -894,6 +901,9 @@ class Executor:
             out = self.model.forward(tokens, ctx)
             debug_sync("after plain decode forward", reqs)
             logits = self.model.logits(out["norm"])
+        think_close.sample(logits, reqs, [r.output_ids[-1] for r in reqs],
+                           getattr(self, "_think_nl", None), getattr(self, "_think_decode", None),
+                           fence_par_flags=[think_close.fence_par(r) for r in reqs])
         next_tokens = self.sampler.sample(logits, [r.params for r in reqs], [r.generator for r in reqs],
                                           sample_masks(reqs, logits.shape[-1])).tolist()
         if self.spec is not None and self.spec.proposer.requirements.capabilities.batched_commit:

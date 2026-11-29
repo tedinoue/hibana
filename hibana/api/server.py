@@ -35,6 +35,7 @@ from hibana.api.parsers.reasoning import ReasoningParser
 from hibana.api.parsers.tools import TOOL_CALL_START, has_tool_call, parse_tool_calls
 from hibana.api.validation import _output_spec, _sampling_from, _stops, _template_kwargs
 from hibana.engine.loop import EngineUnavailable, Ticket, EngineLoop
+from hibana.engine import think_close
 from hibana.engine.grammar import Grammars
 from hibana.engine.sampler import InvalidRequest
 from hibana.engine.scheduler import QueueFull, Scheduler
@@ -205,11 +206,13 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             if reason == "error":
                 raise EngineUnavailable("engine unavailable")
             out += new
+            read = detok._read
             delta_text = detok.update(out)
+            marks = _think_marks(tok, out[read:detok._read]) if delta_text else (() if think_close.ACTIVE else None)
             if detok.stopped:
                 engine.cancel(ticket)
                 finished, reason = True, "stop"
-            r_delta, c_delta = rp.feed(delta_text)
+            r_delta, c_delta = _feed(rp, delta_text, marks)
             if finished:
                 r2, c2 = rp.finish()
                 r_delta += r2
@@ -480,7 +483,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, chat_detok(stop), http)
-        reasoning, content, calls = _split_chat(text, in_reasoning, tools, chat_format)
+        reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
         message: dict[str, Any] = {"role": "assistant", "content": content if content or not calls else None}
         if reasoning:
             message["reasoning_content"] = reasoning
@@ -520,7 +523,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         results = await asyncio.gather(*[_collect(t, chat_detok(stop), http) for t in tickets])
         choices, completion, reasoning_total = [], 0, 0
         for i, (out, text, reason) in enumerate(results):
-            reasoning, content, calls = _split_chat(text, in_reasoning, tools, chat_format)
+            reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
             message: dict[str, Any] = {"role": "assistant", "content": content if content or not calls else None}
             if reasoning:
                 message["reasoning_content"] = reasoning
@@ -646,7 +649,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, detok, http)
-        reasoning, content, calls = _split_chat(text, in_reasoning, tools, chat_format)
+        reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
         stop_reason, stop_sequence = messages_api.stop_reason("tool_calls" if calls else reason, detok.stop_hit)
         return {"id": mid, "type": "message", "role": "assistant", "model": model,
                 "content": messages_api.content_blocks(reasoning, content, calls),
@@ -782,10 +785,28 @@ def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):
     return ReasoningParser(in_reasoning, tools=bool(tools))
 
 
-def _split_chat(text: str, in_reasoning: bool, tools: list | None, chat_format: str = "qwen") -> tuple[str, str, list[dict]]:
+def _feed(rp, text: str, marks: tuple[int, ...] | None):
+    """Feed a reply parser; only the Qwen ReasoningParser takes </think> token marks (recipe 0006)."""
+    return rp.feed(text, marks) if isinstance(rp, ReasoningParser) else rp.feed(text)
+
+
+def _think_marks(tok, ids: list[int]) -> tuple[int, ...] | None:
+    """Char offsets into these ids' decoded text where each real </think> token starts; None where the
+    </think> mask is not installed (think_close.applies), so the parser finds the tag in the text."""
+    if not think_close.ACTIVE:
+        return None
+    marks = []
+    for i, t in enumerate(ids):
+        if t == think_close.CLOSE_ID:
+            marks.append(len(tok.decode(ids[:i], skip_special_tokens=True)))
+    return tuple(marks)
+
+
+def _split_chat(text: str, marks: tuple[int, ...] | None, in_reasoning: bool, tools: list | None,
+                chat_format: str = "qwen") -> tuple[str, str, list[dict]]:
     """Complete chat output as (reasoning, content, tool_calls)."""
     rp = _chat_parser(chat_format, in_reasoning, tools)
-    rp.feed(text)
+    _feed(rp, text, marks)
     rp.finish()
     content, calls = (parse_tool_calls(rp.content, tools) if tools else (rp.content, []))
     return rp.reasoning, content, calls
@@ -862,6 +883,11 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
         log(f"  context length {max_context} -> {pool_tokens}: HIBANA_KV_POOL_TOKENS fixes a smaller KV pool")
         max_context = pool_tokens
     ex = Executor(model, log=log, spec_config=spec_config, max_context=max_context, max_batch=max_batch, num_pages=pool_tokens)
+    if think_close.applies(tok):  # Qwen tokenizers only: id 248069 must be </think> (recipe 0006 port)
+        think_close.install(ex, tok)
+        log(f"  think_close: installed (</think> = id {think_close.CLOSE_ID})")
+    else:
+        log(f"  think_close: off (id {think_close.CLOSE_ID} is not </think> in this tokenizer)")
     ex.capture_graphs(log=log)
     ex.warmup(log=log)
     ex.enable_ssd_tier(log=log)
