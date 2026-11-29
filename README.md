@@ -89,8 +89,9 @@ The fork's 197.3 is within noise of the second, so its extra kernel work adds li
 ### Fortunato's public benchmark (`llm_context_benchmarks`)
 
 [Alfonso Fortunato's comparison](https://github.com/devopsfortunato/Qwen3.8-Flash-Next-FP4-Local-DGX-Spark)
-of six ways to serve Flash Next on one Spark used the following method, which we followed exactly:
-- [`llm_context_benchmarks`](https://github.com/ivanfioravanti/llm_context_benchmarks) `af6d8a4`
+of six ways to serve Flash Next on one Spark used the method below. We followed his stated settings; where his
+write-up names no version, we used the version current at his run date (marked *ours*):
+- [`llm_context_benchmarks`](https://github.com/ivanfioravanti/llm_context_benchmarks) `af6d8a4` (*ours*: the last commit before his 10-20 runs)
 - prose (a summary of a long passage) and code (continue the file) prompts at 0.5k, 8k, 32k and 128k tokens
 - 512 output tokens, temperature 0, thinking off, cold prefill
 - the mean of 2 runs at each size, then the median over the four sizes
@@ -127,9 +128,10 @@ exact pair has no quality loss.
 
 ### Fortunato's quality benchmarks
 
-The same pins and settings as his table: [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench)
-`42a100b` (97 scenarios, hard mode, seed 42, two runs) and [`sixcat-eval`](https://github.com/vcruz305/sixcat-eval)
-v0.8.3 (`--policy strict --full`, 884 items).
+Settings as his write-up states them: [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench)
+2.8.1.dev13 (`42a100b`, 97 scenarios, hard mode, seed 42, two runs) and [`sixcat-eval`](https://github.com/vcruz305/sixcat-eval)
+v0.8.3 (`--full`, 884 items, 4 requests at once). His write-up names no sixcat policy; we used its default,
+`strict` (temperature 0, thinking off).
 
 | | Fork `--fast` | Fork `--exact` | His six engines |
 |---|---:|---:|---:|
