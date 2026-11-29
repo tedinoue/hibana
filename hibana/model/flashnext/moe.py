@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import torch
 
+from hibana import fork
 from hibana.engine.config import current
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
@@ -174,19 +175,44 @@ class MoeLayer:
         )
         return routed[0] if isinstance(routed, (list, tuple)) else routed  # flashinfer 0.6 returns [output]
 
+    _side: dict = {}  # HIBANA_FORK=fast: one side stream per device for the shared expert
+
+    def _shared(self, x: torch.Tensor):
+        """Starts the shared expert and returns finish() -> its output. Upstream (HIBANA_FORK=standard) computes it in
+        finish(), after the routed experts, as before. HIBANA_FORK=fast launches it now on a side stream so it overlaps
+        the routed experts; finish() joins the side stream (captured into the same graph: the side stream forks from
+        and joins the current one, so the bits are unchanged)."""
+        from hibana.kernels.flashnext_fused import ACT_SILU_MUL
+        if not (fork.fast() and x.is_cuda):
+            return lambda: self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+        cur = torch.cuda.current_stream(x.device)
+        side = self._side.get(x.device)
+        if side is None:
+            side = self._side[x.device] = torch.cuda.Stream(x.device)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            out = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+
+        def finish():
+            cur.wait_stream(side)
+            return out
+        return finish
+
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
         ids, weights = self.route(x, ctx)
-        from hibana.kernels.flashnext_fused import ACT_SILU_MUL, moe_combine, moe_combine_pairs
+        from hibana.kernels.flashnext_fused import moe_combine, moe_combine_pairs
         if self.w3 is not None:
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip
             from hibana.kernels.w3_moe import w3_moe
             from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
+            finish = self._shared(x)
             pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
-            shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
+            shared = finish()
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
+        finish = self._shared(x)
         routed = self.routed(x, ids, weights)
-        shared = self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)  # SiLU-mul inside the down projection's quantization
+        shared = finish()  # SiLU-mul inside the down projection's quantization
         return moe_combine(routed, shared, x, self.shared_gate_vec)
