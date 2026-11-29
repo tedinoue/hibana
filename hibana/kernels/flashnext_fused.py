@@ -10,6 +10,7 @@ capture-safe (static shapes, no host syncs).
 
 from __future__ import annotations
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -377,7 +378,8 @@ def _route_rank_kernel(L, Slots, Cand, P, Bits, Dense, stride_l, E: tl.constexpr
 @triton.jit
 def _route_pick_kernel(Slots, Cand, P, Set, Ids, W, R, K: tl.constexpr, C: tl.constexpr,
                        CP: tl.constexpr, NW: tl.constexpr, RB: tl.constexpr, STEPS: tl.constexpr,
-                       HAS_SLOTS: tl.constexpr, KP: tl.constexpr, NONE: tl.constexpr, REPEAT: tl.constexpr):
+                       HAS_SLOTS: tl.constexpr, KP: tl.constexpr, NONE: tl.constexpr, REPEAT: tl.constexpr,
+                       PARSEVAL: tl.constexpr = False, BETA: tl.constexpr = 0.0):
     rr = tl.arange(0, RB)
     core = tl.load(Set + tl.arange(0, NW))  # the call's set, from `_budget_select_kernel`
     rows = tl.program_id(0) * RB + rr
@@ -394,7 +396,15 @@ def _route_pick_kernel(Slots, Cand, P, Set, Ids, W, R, K: tl.constexpr, C: tl.co
     slot = tl.cumsum(a, 1) - 1  # output slot of each rank: the candidates in the set, in rank order
     chosen = pull & (slot < K) & real[:, None]
     used = tl.where(real, tl.minimum(tl.sum(a, 1), K), 0)
-    total = tl.sum(tl.where(chosen, p, 0.0), 1)
+    if PARSEVAL:
+        sum_topk = tl.sum(tl.where(j < K, p, 0.0), 1)
+        if BETA != 0.0:
+            sum_kept = tl.sum(tl.where(chosen, p, 0.0), 1)
+            total = (1.0 - BETA) * sum_topk + BETA * sum_kept
+        else:
+            total = sum_topk
+    else:
+        total = tl.sum(tl.where(chosen, p, 0.0), 1)
     smask = live[:, None] & chosen
     tl.store(Ids + rows[:, None] * K + slot, cand, mask=smask)
     tl.store(W + rows[:, None] * K + slot, p / total[:, None], mask=smask)
@@ -478,7 +488,10 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     experts, renormalized over them. Four launches, no atomics (the same bits on every run), no host sync:
     graph-capturable."""
     r, e = logits.shape
-    block, cp = triton.next_power_of_2(e), triton.next_power_of_2(ROUTE_CANDIDATES)
+    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES)
+    parseval = os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
+    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0")
+    block, cp = triton.next_power_of_2(e), triton.next_power_of_2(cands)
     nw = block // 32
     dev = logits.device
     cand = torch.empty((r, cp), dtype=torch.int32, device=dev)
@@ -490,7 +503,7 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     ids = torch.empty((r, k), dtype=torch.int32, device=dev)
     w = torch.empty((r, k), dtype=torch.float32, device=dev)
     sl = cand if slots is None else slots
-    common = dict(C=ROUTE_CANDIDATES, CP=cp, STEPS=steps, HAS_SLOTS=slots is not None)
+    common = dict(C=cands, CP=cp, STEPS=steps, HAS_SLOTS=slots is not None)
     # one warp per row: each of the ROUTE_CANDIDATES rank passes reduces with warp shuffles alone
     _route_rank_kernel[(r,)](logits, sl, cand, p, bits, dense, logits.stride(0), e, BLOCK=block, KEEP=keep, K=k,
                              num_warps=1, **common)
@@ -500,7 +513,7 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
                                  HAS_SLOTS=slots is not None, num_warps=4)
     # the rows take their candidates in the set in rank order: a row's top `keep` are in it, so they come first
     _route_pick_kernel[(triton.cdiv(r, rb),)](sl, cand, p, chosen, ids, w, r, k, NW=nw, RB=rb, num_warps=4,
-                                              KP=triton.next_power_of_2(k), NONE=e, REPEAT=repeat, **common)
+                                              KP=triton.next_power_of_2(k), NONE=e, REPEAT=repeat, PARSEVAL=parseval, BETA=beta, **common)
     return ids, w
 
 

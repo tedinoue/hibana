@@ -6,10 +6,28 @@ this driver owns target verify buffers, graph replay and acceptance metrics.
 
 from __future__ import annotations
 
+from hibana.engine.think_guard import (
+    _CLOSE_ID as _TG_CLOSE_ID,
+    apply_think_guard as _apply_think_guard,
+    think_close_bias as _think_close_bias,
+)
+
+
 import time
 from dataclasses import dataclass
 
 import torch
+
+def _pinned_tolist(t: torch.Tensor) -> list:
+    key = (t.dtype, tuple(t.shape))
+    buf = _PINNED_DTOH_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        _PINNED_DTOH_CACHE[key] = buf
+    buf.copy_(t, non_blocking=False)
+    return buf.tolist()
+
+_PINNED_DTOH_CACHE: dict = {}
 
 from hibana.engine.context import ForwardContext
 from hibana.engine.request import Request
@@ -482,6 +500,7 @@ class SpecDecoder:
                 # The masked argmax, written into the graph's own buffer: the device acceptance graph reads it there
                 # (and the masked logits for the relaxed rule). Sampled batches read the masked logits themselves.
                 z_flat.copy_(logits.argmax(-1))
+            think_biased = False
             accept = getattr(graphs, "accept", None)
             if accept is not None and self.device_accept and (accept.eligible_sampled(batch.requests, batch.proposal) if batch.sampled
                                                               else accept.eligible(batch.requests)):
@@ -489,12 +508,13 @@ class SpecDecoder:
                     torch.cuda.synchronize()
                 if accept.round(batch, batch.proposal.tokens, batch.started, batch.prepared):
                     return  # else a sampled law wider than its candidates: the host path below
+                think_biased = batch.sampled  # the sampled decision graph already added the </think> bias to these logits
             norm = norm_rows.view(b_sz, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
             layers = {lid: value.view(b_sz, s_len, -1).clone() for lid, value in layers.items()} if layers else None
             z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
             relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                         self._cells(b_sz, s_len, k))
-            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
+            self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, think_bias=not think_biased)
             return
         ctx = self.context(batch, self._eager_wrapper())
         self.finish(batch, self.ex.model.forward(batch.tokens, ctx))
@@ -604,12 +624,13 @@ class SpecDecoder:
                                                                     self._cells(b_sz, s_len, k))
         self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed)
 
-    def _accept_batch(self, batch, z, features, relaxed=None):
+    def _accept_batch(self, batch, z, features, relaxed=None, think_bias=True):
         self._accept(batch.requests, batch.proposal.tokens, z, features, batch.started, batch.prepared,
-                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence)
+                     proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
+                     think_bias=think_bias)
 
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
-                limits=None) -> None:
+                limits=None, think_bias=True) -> None:
         if self.timing:
             torch.cuda.synchronize()
         t2 = time.perf_counter()
@@ -629,7 +650,7 @@ class SpecDecoder:
             # did not rank first. Downloaded with everything else, one sync.
             flags_t = (prefix.bool() & ~exact) if relaxed is not None else torch.zeros_like(exact)
             self.waiting()
-            packed = torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1).tolist()
+            packed = _pinned_tolist(torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             z_l = [row[k:2 * k + 1] for row in packed]
             acc = [row[2 * k + 1] for row in packed]
@@ -643,6 +664,12 @@ class SpecDecoder:
             # laws wider than the candidates, verify row by row (`verify_rows`).
             acc_rows, corr_rows, target_rows, flag_rows = [], [], [], []
             batched = None
+            if think_bias:  # host path: add the </think> bias unless the device decision graph already did
+                with torch.inference_mode():
+                    for _i, _req in enumerate(reqs):
+                        _tb = _think_close_bias(_req)
+                        if _tb > 0.0:
+                            z[_i, :, _TG_CLOSE_ID].add_(_tb)
             if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
                 batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
                                        rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])
@@ -672,8 +699,8 @@ class SpecDecoder:
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))
                     target_rows.append(torch.full((s_len,), -1, dtype=y.dtype, device=y.device).index_put_((a_t.reshape(1),), c_t.reshape(1)))
-            packed = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
-                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1).tolist()
+            packed = _pinned_tolist(torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
+                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1))
             y_l = [row[:k] for row in packed]
             acc = [row[k] for row in packed]
             # Sampled rows carry only their correction at index a (-1 elsewhere).
@@ -722,6 +749,8 @@ class SpecDecoder:
                 ex.state.commit(r, count, ssm=self.inter_ssm_all[:, i, count - 1],
                                 conv=self.conv_windows_all[:, i, count - 1],
                                 aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
+            emitted = _apply_think_guard(r, emitted)
+            outputs[i] = emitted
             for tok in emitted:
                 r.push(int(tok))
             depth = k if limits is None else limits[i]

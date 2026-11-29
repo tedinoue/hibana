@@ -267,6 +267,8 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (14336, 5120, 16): 1, (14336, 5120, 32): 1, (14336, 5120, 64): 1,
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
+    # Flash-Next trunk decode/verify shape tuned on GB10 (48 SMs)
+    (13312, 2560, 16): 4,
 }
 SPLIT_TARGET = {16: 192, 32: 96, 64: 48}  # blocks (4 warps, 128 rows) a launch should reach before K stays whole
 

@@ -211,7 +211,11 @@ class FlashNext:
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
         # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        skipped = [name for name in names if linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128]
+        import os, re
+        skip_re = os.environ.get("HIBANA_W3_SKIP_REGEX", "").strip()
+        skip_pat = re.compile(skip_re) if skip_re else None
+        skipped = [name for name in names if (linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128)
+                   or (skip_pat is not None and skip_pat.search(name))]
         loads = [(name, linears[name], linears[name].shard) for name in names if name not in skipped]
         for (_, lin, _), w3 in zip(loads, calibrated.load_many(loads)):
             lin.w3 = w3

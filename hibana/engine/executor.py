@@ -779,6 +779,14 @@ class Executor:
         self.prefill_batch([(b, 40), (c, 70)])
         for r in (a, b, c):
             self.release(r)
+        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0")
+        if _warm_chunk >= 2048 and self.max_context >= _warm_chunk + 64:
+            self.flush_cache()
+            for _wc in (2048, _warm_chunk) if _warm_chunk > 2048 else (_warm_chunk,):
+                _w = self.admit(random_ids(_wc, 19 + (_wc // 1024), *text), params)
+                self.prefill(_w, max_tokens=_wc)
+                self.release(_w)
+                self.flush_cache()
         if self.max_batch > 4:
             self.flush_cache()  # sixteen live warmup rows need every state slot the plan guarantees
         if self.spec is not None:
