@@ -27,6 +27,19 @@ from hibana.hardware.gb10 import HOST_FLOOR_KIB
 from hibana.launch.guard import floor_kib
 
 
+def fork_mode(env: Mapping[str, str] | None = None) -> str:
+    """HIBANA_FORK: "standard" (default, upstream's behavior) or "fast" (hibana/fork.py)."""
+    mode = ((os.environ if env is None else env).get("HIBANA_FORK", "standard").strip().lower() or "standard")
+    if mode not in ("standard", "fast"):
+        raise ValueError(f"HIBANA_FORK must be standard or fast, got {mode!r}")
+    return mode
+
+
+def publish_fork_mode(mode: str) -> None:
+    """The normalized mode back into the environment, for the CUDA extensions (w3_gemm.cu reads HIBANA_FORK once)."""
+    os.environ["HIBANA_FORK"] = mode
+
+
 def _flag(env: Mapping[str, str], name: str, default: bool = False) -> bool:
     value = env.get(name)
     return default if value is None else value == "1"
