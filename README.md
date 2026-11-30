@@ -31,6 +31,9 @@ Most of the speed comes from work by others, which this fork carries in:
 - **Hibana** itself, the engine, its 3-bit copies, `tools/h2h_pr.py` and `tools/lossy_gate.py`, is
   [sharar-project/hibana](https://github.com/sharar-project/hibana).
 
+The recipe's patches are used under its MIT License; the notices are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
 This fork's own changes are:
 - the one switch and its two groups, so that `off` reproduces upstream
 - depth inheritance for batch sizes the profile doesn't name (batch 6)

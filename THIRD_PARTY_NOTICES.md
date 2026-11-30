@@ -23,6 +23,7 @@ a new file, and add a row here in the same commit.
 | FlashInfer, <https://github.com/flashinfer-ai/flashinfer> | A dependency (paged attention, NVFP4/FP8 GEMM, activation quantization, sampling); `hibana/kernels/cute/residual_norm.py` vendors the body of 0.6.17's CuTe `FusedAddRMSNormKernel` with quantizing epilogues added; `hibana/kernels/cute/gdn/` derives a 32-token-chunk GDN prefill kernel from 0.6.17's `gdn_kernels/delta_rule_dsl` (its `LICENSE` bundled) | Apache License 2.0 |
 | b12x 1.5.0 (PyPI `b12x`) | A dependency on GB10 (the `gb10` extra), nothing vendored: Bolt's SM120 block-scaled GEMMs (`hibana/model/bolt/linear.py`) and fused IQ2_XXS MoE (`hibana/kernels/b12x_iq2_moe.py`) | Apache License 2.0 |
 | ggml-org/llama.cpp, <https://github.com/ggml-org/llama.cpp>, snapshot `d327bf1f0780f87b8c01b367b61853b0c291d7c4` | IQ2_XS/XXS codebooks in `weights/iq2_xs_grid.py` and `weights/iq2_grid.py`, Q8_0/IQ2 layout decoding in `weights/ggml.py` and `kernels/csrc/ggml_codec.cuh` (used by the routed-expert kernel); license verified at this commit | MIT, Copyright (c) 2023-2026 The ggml authors |
+| prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast, <https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast>, v1.2.0, which builds on dedene/Hibana-Qwen3.8-Flash-Next-DGX-Spark, <https://github.com/dedene/Hibana-Qwen3.8-Flash-Next-DGX-Spark> (this fork only) | Patch 0004, the v1.1 speed stack (commit `41814823`, gated behind `HIBANA_FORK` in `08e329e8` and `1e0115ad`); patch 0005, guided long-context draft attention (`62f48c75`); patch 0006, `</think>` as the real token (`1c80d054`, gated in `c41f67e4`). The distilled MTP draft head it uses is not included; it is downloaded from Hugging Face under its model card | MIT, Copyright (c) 2026 Peter Dedene; Copyright (c) 2026 prestonlogan |
 
 ## ggml MIT notice
 
@@ -128,3 +129,28 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Flash-Next recipe MIT notice (this fork)
+
+MIT License
+
+Copyright (c) 2026 Peter Dedene
+Copyright (c) 2026 prestonlogan (image input patches 0002 and 0003, documentation)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

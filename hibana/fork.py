@@ -1,4 +1,4 @@
-"""The fork's switch and its two groups (claude-workspace cal/specs/HIBANA_FORK_OPT_SPEC.md "Profiles: one setting").
+"""The fork's switch and its two groups (see the README, "What runs where").
 
 HIBANA_FORK=on (default) or off. "off" serves upstream's behavior and exists for A/B arms only. With "on", the served
 profile picks what runs: the DRAFT-SIDE group (what the drafts are and how deep: the distilled head, the shortlist,
