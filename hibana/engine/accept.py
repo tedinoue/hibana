@@ -16,7 +16,8 @@ MAX_STOPS = 8  # stop token ids a request may carry on the device path (more: ea
 
 
 def accept_block(y: torch.Tensor, z: torch.Tensor, logits: torch.Tensor | None, relax: torch.Tensor,
-                 budget: torch.Tensor, stops: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                 budget: torch.Tensor, stops: torch.Tensor,
+                 stats: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns (accepted [b], counts [b], flags [b, k]) for one verify block.
 
     y [b, k] drafted tokens; z [b, k+1] the target's argmax rows; logits
@@ -24,6 +25,9 @@ def accept_block(y: torch.Tensor, z: torch.Tensor, logits: torch.Tensor | None, 
     relax [2, b] per-row (top-k, margin), top-k 0 disables the relaxed rule;
     budget [b] output tokens the request may still emit (0 for padded rows);
     stops [b, MAX_STOPS] stop token ids padded with -1.
+    stats: (above, gap) [b, k] from kernels/relaxed_rank.rank_gap in place of
+    logits: the same FP32 count of logits above the draft and top-minus-draft
+    gap, from one pass over the vocabulary instead of three.
 
     counts is the number of emitted tokens: accepted + 1, cut at the budget
     and at the first stop token; flags marks drafted positions in the
@@ -32,7 +36,11 @@ def accept_block(y: torch.Tensor, z: torch.Tensor, logits: torch.Tensor | None, 
     b, k = y.shape
     s = k + 1
     exact = y == z[:, :k]
-    if logits is not None:
+    if stats is not None:
+        rank, gap = stats[0].float(), stats[1]
+        relaxed = (rank < relax[0].unsqueeze(1)) & (gap <= relax[1].unsqueeze(1))
+        match = exact | relaxed
+    elif logits is not None:
         ly = logits.gather(-1, y.unsqueeze(-1)).squeeze(-1).float()
         lmax = logits.max(-1).values.float()
         rank = (logits > ly.unsqueeze(-1)).sum(-1).float()

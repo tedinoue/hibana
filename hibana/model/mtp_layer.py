@@ -30,10 +30,13 @@ class MtpLayer:
         self.device, self.rope = device, rope
         self.ragged = ops.RaggedAttention(device, target.num_attention_heads, target.num_kv_heads, target.head_dim)
         self.attn = FlashNextAttention(w, prefix, 0, device, rope, self.ragged, target, precision, sharded=False)
-        self.kv = KvPool(num_pages, device, layer_ids=[0], dtype=torch.bfloat16, target=target, padding_rows=padding_rows)
+        # HIBANA_MTP_KV_FP8=1: the draft KV in FP8 (scale 1.0, as the target's FP8 KV): half the bytes each draft step reads
+        import os
+        kv_dtype = torch.float8_e4m3fn if os.environ.get("HIBANA_MTP_KV_FP8") == "1" else torch.bfloat16
+        self.kv = KvPool(num_pages, device, layer_ids=[0], dtype=kv_dtype, target=target, padding_rows=padding_rows)
         self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
         self._attn = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._ws, "NHD")
-        self.attention = AttentionPlanner(AttentionGeometry.of_target(target, 1, torch.bfloat16))  # BF16 draft KV, page 1
+        self.attention = AttentionPlanner(AttentionGeometry.of_target(target, 1, kv_dtype))  # the draft KV's dtype, page 1
 
     def plan(self, qo_lens: list[int], kv_pages: list[torch.Tensor]) -> None:
         # Host index pointers: plan() reads them on the CPU (a device tensor would sync).

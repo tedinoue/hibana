@@ -159,9 +159,14 @@ class AcceptGraphs:
             accepted, counts, _ = accept_block(st["y"], z, None, st["relax"], meta[:, 0], meta[:, 3:])
             flags = st["flags_s"].bool()
         else:
+            from hibana.kernels.relaxed_rank import rank_gap
             z = vst["argmax"][:b * s].view(b, s)
-            logits = vst["logits"][:b * s].view(b, s, -1)[:, :k]
-            accepted, counts, flags = accept_block(st["y"], z, logits, st["relax"], meta[:, 0], meta[:, 3:])
+            # one pass over each drafted position's logits (rank above the draft, top minus draft) in place of
+            # accept_block's three: the same FP32 statistics, so the same decisions (relaxed_rank.py)
+            rows = (torch.arange(b, device=self.device).unsqueeze(1) * s + torch.arange(k, device=self.device)).reshape(-1)
+            above, gap = rank_gap(vst["logits"][:b * s], rows, st["y"].reshape(-1))
+            accepted, counts, flags = accept_block(st["y"], z, None, st["relax"], meta[:, 0], meta[:, 3:],
+                                                   stats=(above.view(b, k), gap.view(b, k)))
         st["counts"].copy_(counts)
         st["packet"].copy_(torch.cat([st["y"], z, accepted.unsqueeze(1), counts.unsqueeze(1), flags.to(torch.int64)], dim=1))
 

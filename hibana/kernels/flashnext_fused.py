@@ -953,7 +953,8 @@ def expert_gemv_fused(w: torch.Tensor, scale: torch.Tensor, x: torch.Tensor, idx
 # ---- attention q/k norm + RoPE, v, and the KV write in one launch (the draft layer's rows) ----
 @triton.jit
 def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, stride_qt, stride_qh, stride_kc, stride_kh, eps,
-                         HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, R: tl.constexpr, HALF: tl.constexpr):
+                         HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, R: tl.constexpr, HALF: tl.constexpr,
+                         FP8: tl.constexpr = False):
     t = tl.program_id(0)
     h = tl.program_id(1)
     cols = tl.arange(0, D)
@@ -961,6 +962,8 @@ def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, s
     if h >= HQ + HKV:  # v: a copy into the cache
         hv = h - HQ - HKV
         v = tl.load(QKV + t * stride_t + HQ * 2 * D + HKV * D + hv * D + cols)
+        if FP8:  # an FP8 cache: the BF16 value rounded to nearest even (the target's FP8 KV, scale 1.0)
+            v = v.to(tl.float8e4nv, fp_downcast_rounding="rtne")
         tl.store(VC + page * stride_kc + hv * stride_kh + cols, v)
     else:
         # `qk_norm_rope._norm_rope_kernel`, its arithmetic unchanged; q to its own tensor, k into the cache
@@ -976,7 +979,11 @@ def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, s
         w = tl.load(w_ptr + cols).to(tl.float32)
         rstd = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
         y = (x * rstd * (1.0 + w)).to(tl.bfloat16).to(tl.float32)
-        tl.store(out + cols, y.to(tl.bfloat16), mask=cols >= R)
+        yb = y.to(tl.bfloat16)
+        if FP8 and h >= HQ:
+            tl.store(out + cols, yb.to(tl.float8e4nv, fp_downcast_rounding="rtne"), mask=cols >= R)
+        else:
+            tl.store(out + cols, yb, mask=cols >= R)
         lane = tl.arange(0, HALF)
         pos = tl.load(Pos + t)
         cos = tl.load(CosSin + pos * R + lane).to(tl.float32)
@@ -989,8 +996,13 @@ def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, s
         y2 = (x2 * rstd * (1.0 + w2)).to(tl.bfloat16).to(tl.float32)
         o1 = y1 * cos - y2 * sin
         o2 = y2 * cos + y1 * sin
-        tl.store(out + lane, o1.to(tl.bfloat16))
-        tl.store(out + HALF + lane, o2.to(tl.bfloat16))
+        b1, b2 = o1.to(tl.bfloat16), o2.to(tl.bfloat16)
+        if FP8 and h >= HQ:
+            tl.store(out + lane, b1.to(tl.float8e4nv, fp_downcast_rounding="rtne"))
+            tl.store(out + HALF + lane, b2.to(tl.float8e4nv, fp_downcast_rounding="rtne"))
+        else:
+            tl.store(out + lane, b1)
+            tl.store(out + HALF + lane, b2)
 
 
 def qkv_epilogue(qkv: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
@@ -999,10 +1011,11 @@ def qkv_epilogue(qkv: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tens
     """`qk_norm_rope` plus `KvPool.write` (page size 1) of k and v in one launch: returns q [T, Hq, D]; k and v land
     in the caches at [pages, 0]. qkv rows are [head0: q | gate, ..., k heads, v heads] with unit column stride."""
     t = qkv.shape[0]
-    assert qkv.stride(1) == 1 and k_cache.stride(-1) == 1 and k_cache.stride() == v_cache.stride() and k_cache.dtype == torch.bfloat16
+    assert qkv.stride(1) == 1 and k_cache.stride(-1) == 1 and k_cache.stride() == v_cache.stride() and k_cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+    # an FP8 cache (the draft's with HIBANA_MTP_KV_FP8) takes k and v cast at store, scale 1.0 as the target's FP8 KV
     q = torch.empty((t, num_heads, head_dim), dtype=torch.bfloat16, device=qkv.device)
     _qkv_epilogue_kernel[(t, num_heads + 2 * num_kv_heads)](
         qkv, cos_sin, positions, q_weight, k_weight, q, k_cache, v_cache, pages, qkv.stride(0), q.stride(0), q.stride(1),
         k_cache.stride(0), k_cache.stride(2), eps, HQ=num_heads, HKV=num_kv_heads, D=head_dim, R=rotary_dim, HALF=rotary_dim // 2,
-        num_warps=4)
+        FP8=k_cache.dtype == torch.float8_e4m3fn, num_warps=4)
     return q
