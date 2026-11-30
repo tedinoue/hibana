@@ -955,8 +955,11 @@ def expert_gemv_fused(w: torch.Tensor, scale: torch.Tensor, x: torch.Tensor, idx
 def _kv_fp8(x):
     """A BF16 k/v value as the target's FP8 KV stores it (torch `.to(float8_e4m3fn)`, scale 1.0): saturate to +-448 in
     FP32, then round to nearest even. Unclamped, Triton's rtne downcast can give NaN where torch saturates.
-    tests/gpu/test_kv_fp8_cast.py checks it against torch over all 65,536 BF16 bit patterns."""
-    return tl.minimum(tl.maximum(x.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    tests/gpu/test_kv_fp8_cast.py checks it against torch over all 65,536 BF16 bit patterns. A NaN stays NaN, as in torch:
+    the clamp alone sent all 254 BF16 NaN patterns to -448 (GPU, 11-30 14:47), which would hide a NaN in the draft KV."""
+    f = x.to(tl.float32)
+    c = tl.minimum(tl.maximum(f, -448.0), 448.0)
+    return tl.where(f != f, f, c).to(tl.float8e4nv, fp_downcast_rounding="rtne")
 
 
 @triton.jit
