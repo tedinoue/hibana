@@ -22,6 +22,18 @@ class MtpState:
     qsa_guide_pages: torch.Tensor | None = None
 
 
+def guided_pages(attended: torch.Tensor, guide: torch.Tensor, local: int, first_page) -> torch.Tensor:
+    """The pages a guided draft step attends: the target's layer-43 selection (`guide`) followed by the most recent
+    `local` of `attended`, each page once. The selection often holds recent pages too; attending one twice would give it
+    double weight in the draft's softmax. The request's first page is dropped from the selection: the dense path starts at
+    page 1 (position 0 has no previous hidden state, so its draft KV row is never written)."""
+    recent = attended[-local:]
+    if guide.dtype != recent.dtype:
+        guide = guide.to(recent.dtype)
+    keep = ~torch.isin(guide, recent) & (guide != first_page)
+    return torch.cat([guide[keep], recent])
+
+
 def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
     """The head's draft token through its draft head (`proposers/draft_head.py`): the target's own head by default."""
     return head.draft_head.argmax(head.head_input(hidden))
@@ -221,10 +233,7 @@ class MtpProposer:
                 guide = state.qsa_guide_pages
                 if (self.qsa_guide and guide is not None and not getattr(r, "media", None)
                         and r.context_len > self.qsa_guide_min_context and attended.shape[0] > self.qsa_guide_local):
-                    recent = attended[-self.qsa_guide_local:]
-                    if guide.dtype != recent.dtype:
-                        guide = guide.to(recent.dtype)
-                    attended = torch.cat([guide, recent])
+                    attended = guided_pages(attended, guide, self.qsa_guide_local, r.pages[0])
                     if not self._qsa_guide_logged:
                         print(f"qsa guide draft active width {int(guide.shape[0])}", flush=True)
                         self._qsa_guide_logged = True

@@ -27,25 +27,32 @@ def _reconstruct(h0, raw_k, raw_v, gates, betas, slots, counts, out,
     count = tl.load(counts + row)
     ok, ov = tl.arange(0, BK), iv * BV + tl.arange(0, BV)
     mask = (ok[:, None] < K) & (ov[None, :] < V)
-    state = tl.load(h0 + layer * STATE_LAYER + slot * STATE_SLOT + hv * K * V
-                    + ov[None, :] * K + ok[:, None], mask, 0).to(tl.float32)
-    for t in range(count):
-        k = tl.load(raw_k + ((layer * B + row) * H + head) * S * K + t * K + ok,
-                    ok < K, 0).to(tl.float32)
-        v = tl.load(raw_v + ((layer * B + row) * HV + hv) * S * V + t * V + ov,
-                    ov < V, 0).to(tl.float32)
-        g = tl.load(gates + ((layer * B + row) * HV + hv) * S + t)
-        beta = tl.load(betas + ((layer * B + row) * HV + hv) * S + t)
-        k = k / tl.sqrt(tl.sum(k * k) + 1e-6)
-        state *= tl.exp(g)
-        v -= _col_dot(state, k, BK, BV)
-        v *= beta
-        state += k[:, None] * v[None, :]
+    # In place, a row with no committed steps (a padded row of a device-accept bucket: count 0, the dummy slot) would
+    # store back exactly what it loaded, so it skips both: the slot is unchanged and its state's bytes are not moved.
+    # The separate-output oracle still writes every row.
+    work = count >= 0
     if INPLACE:
-        offset = layer * STATE_LAYER + slot * STATE_SLOT + hv * K * V
-    else:
-        offset = ((layer * B + row) * HV + hv) * K * V
-    tl.store(out + offset + ov[None, :] * K + ok[:, None], state, mask)
+        work = count > 0
+    if work:
+        state = tl.load(h0 + layer * STATE_LAYER + slot * STATE_SLOT + hv * K * V
+                        + ov[None, :] * K + ok[:, None], mask, 0).to(tl.float32)
+        for t in range(count):
+            k = tl.load(raw_k + ((layer * B + row) * H + head) * S * K + t * K + ok,
+                        ok < K, 0).to(tl.float32)
+            v = tl.load(raw_v + ((layer * B + row) * HV + hv) * S * V + t * V + ov,
+                        ov < V, 0).to(tl.float32)
+            g = tl.load(gates + ((layer * B + row) * HV + hv) * S + t)
+            beta = tl.load(betas + ((layer * B + row) * HV + hv) * S + t)
+            k = k / tl.sqrt(tl.sum(k * k) + 1e-6)
+            state *= tl.exp(g)
+            v -= _col_dot(state, k, BK, BV)
+            v *= beta
+            state += k[:, None] * v[None, :]
+        if INPLACE:
+            offset = layer * STATE_LAYER + slot * STATE_SLOT + hv * K * V
+        else:
+            offset = ((layer * B + row) * HV + hv) * K * V
+        tl.store(out + offset + ov[None, :] * K + ok[:, None], state, mask)
 
 
 def reconstruct(initial, raw_k, raw_v, gates, betas, slots, counts, out=None):
