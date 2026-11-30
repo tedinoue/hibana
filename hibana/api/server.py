@@ -13,7 +13,9 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import datetime
 import json
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -59,6 +61,59 @@ def _memory_gib() -> dict:
             "rss": gib(rss)}
 
 
+_LOG_FALSE = {"0", "false", "no", "off", ""}
+_LOG_QUIET = {"/health", "/ready", "/metrics"}  # the healthcheck and scrapers must not bury real traffic
+
+
+def _log_requests_enabled() -> bool:
+    return os.environ.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in _LOG_FALSE
+
+
+class RequestLogMiddleware:
+    """One JSON line per HTTP request on stdout, emitted after the response (including SSE) has been sent.
+
+    The engine handlers add token counters and timings to `scope["state"]["log"]`; this middleware adds the HTTP
+    method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip.
+    """
+
+    def __init__(self, app, ignore: str = ""):
+        self.app = app
+        self.enabled = _log_requests_enabled()
+        self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not self.enabled or scope.get("path") in self.quiet:
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        rid = uuid.uuid4().hex[:12]
+        state["log"] = {}
+        started = time.perf_counter()
+        status, error = 500, None
+
+        async def send_wrapper(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:  # a 500 still gets a line, with the exception in it
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            line = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "rid": rid, "method": scope.get("method"), "path": scope.get("path"), "status": status,
+                "ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+            if error:
+                line["error"] = error
+            line.update(state.get("log") or {})
+            print(json.dumps(line, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
 def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, describe: dict, grammars: Grammars | None = None,
                vision=None) -> FastAPI:
     """`vision`: the target's vision encoder (`model.vision`, engine/contracts.VisionEncoder) when it serves image
@@ -82,6 +137,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         await asyncio.to_thread(engine.thread.join, 6)
 
     app = FastAPI(title="hibana", lifespan=lifespan)
+    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
     started = time.time()
     # Messages API requests this server declines or reduces, to see what harnesses send.
     messages_stats = {"server_tools_ignored": 0}
@@ -128,11 +184,45 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     async def engine_unavailable(http, exc):
         return JSONResponse({"error": {"message": "engine unavailable", "type": "server_error"}}, status_code=503)
 
-    async def _stream(events, ticket):
+    def _request_stats(http: HttpRequest | None, ticket: Ticket, reason: str) -> None:
+        """Add generation counters to this request's log line (emitted by RequestLogMiddleware)."""
+        if http is None or ticket.req is None:
+            return
+        stats = getattr(http.state, "log", None)
+        if stats is None:  # HIBANA_LOG_REQUESTS=0
+            return
+        try:
+            req = ticket.req
+            stats.update({
+                "prompt_tokens": len(req.prompt_ids),
+                "completion_tokens": len(req.output_ids),
+                "cached_tokens": req.prefix_len,
+                "finish_reason": reason or req.finish_reason or None,
+            })
+            if req.media:
+                stats["images"] = len(req.media)
+            if req.t_first_token:
+                stats["ttft_ms"] = round(req.ttft * 1000, 1)
+            if req.prefill_seconds:
+                stats["prefill_ms"] = round(req.prefill_seconds * 1000, 1)
+            decode = req.t_finish - req.t_first_token if req.t_finish and req.t_first_token else 0
+            if decode > 0 and req.output_ids:
+                stats["decode_tok_s"] = round(len(req.output_ids) / decode, 1)
+            if req.spec_rounds:
+                stats["spec_rounds"] = req.spec_rounds
+                stats["spec_accept_rate"] = round(req.spec_accepted / max(1, req.spec_proposed), 3)
+                stats["spec_emitted"] = req.spec_emitted
+                if req.params.relaxed:
+                    stats["spec_relaxed"] = req.spec_relaxed
+        except Exception:  # a log line must never break a request
+            pass
+
+    async def _stream(events, ticket, http: HttpRequest | None = None):
         try:
             async for event in events:
                 yield event
         finally:
+            _request_stats(http, ticket, getattr(ticket.req, "finish_reason", ""))  # never raises: a log line must not skip the cancel
             engine.cancel(ticket)
 
     async def _collect(ticket: Ticket, detok: Detokenizer, http: HttpRequest | None) -> tuple[list[int], str, str]:
@@ -142,6 +232,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         while True:
             if http is not None and await http.is_disconnected():
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "cancelled")
                 return ids, detok.text, "cancelled"
             try:
                 new, finished, reason = await asyncio.wait_for(ticket.queue.get(), timeout=0.5)
@@ -149,15 +240,19 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 continue
             except asyncio.CancelledError:
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "cancelled")
                 raise
             if reason == "error":
+                _request_stats(http, ticket, "error")
                 raise EngineUnavailable("engine unavailable")
             ids += new
             detok.update(ids)
             if detok.stopped:
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "stop")
                 return ids, detok.text, "stop"
             if finished:
+                _request_stats(http, ticket, reason)
                 return ids, detok.text, reason
 
     async def _chat_prompt(messages: list[dict], tools: list | None, thinking: bool, kwargs: dict,
@@ -337,7 +432,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     if finished:
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
         return {"text": text, "output_ids": out, "meta_info": meta(len(out), reason)}
 
@@ -401,7 +496,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield f"data: {json.dumps({'id': cid, 'object': 'text_completion', 'created': created, 'model': response_model, 'choices': [], 'usage': usage(len(out))})}\n\n"
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
         choice = {"index": 0, "text": text, "finish_reason": reason}
         if return_token_ids:
@@ -480,7 +575,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 except EngineUnavailable:
                     yield 'data: {"error": {"message": "engine unavailable", "type": "server_error"}}\n\n'
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, chat_detok(stop), http)
         reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
@@ -646,7 +741,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield sse("message_stop", {"type": "message_stop"})
                 except EngineUnavailable:
                     yield sse("error", messages_api.error_body("overloaded_error", "engine unavailable"))
-            return StreamingResponse(_stream(events(), ticket), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
 
         out, text, reason = await _collect(ticket, detok, http)
         reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
