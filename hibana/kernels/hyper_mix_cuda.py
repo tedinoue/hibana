@@ -15,7 +15,7 @@ _SRC_TC = _DIR / "hyper_mix_tc.cu"
 
 @lru_cache(maxsize=1)
 def _mod_v2():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     rev = hashlib.sha256(_SRC_V2.read_bytes()).hexdigest()[:16]
@@ -24,7 +24,7 @@ def _mod_v2():
 
 @lru_cache(maxsize=1)
 def _mod_tc():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
     rev = hashlib.sha256(_SRC_TC.read_bytes()).hexdigest()[:16]

@@ -64,6 +64,7 @@ def test_jit_cache_includes_shared_codec_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "_SRC", source)
     monkeypatch.setattr(backend, "_CODEC", header)
     monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "12.1a")
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "ext"))  # jit.load makes the build directory
     loaded, cache = [], {}
     monkeypatch.setattr(cpp_extension, "load", lambda *, name, **kwargs: cache.setdefault(name, object()))
     try:

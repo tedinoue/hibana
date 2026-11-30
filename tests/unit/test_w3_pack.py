@@ -14,6 +14,7 @@ def test_kernel_cache_tracks_source_content_across_image_rollbacks(tmp_path, mon
     source = tmp_path / 'w3_gemm.cu'
     monkeypatch.setattr(w3, '_SRC', source)
     monkeypatch.setenv('TORCH_CUDA_ARCH_LIST', '12.1a')
+    monkeypatch.setenv('TORCH_EXTENSIONS_DIR', str(tmp_path / 'ext'))  # jit.load makes the build directory
     modules = {}
     monkeypatch.setattr(cpp_extension, 'load', lambda *, name, **kwargs: modules.setdefault(name, object()))
     loaded = []
