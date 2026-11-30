@@ -16,7 +16,7 @@ Adds on top of THINK_GUARD v3:
        visible content or tool call, replaces EOS once with `\n\n` (271) so it produces its answer/action.
   3. Code/tool-call aware visible repetition guard (Issue 1 fix):
      - Tracks <tool_call> (248058) ... </tool_call> (248059) and ``` fences (71093, 52451).
-     - Never false-triggers on normal code n-gram repetition inside tool calls or code fences.
+     - Never rewrites a speculative round containing any part of a tool call.
      - Still catches real degenerate loops in thinking, visible prose, and stuck code loops.
 """
 from __future__ import annotations
@@ -66,14 +66,16 @@ _LONG_WIN = int(os.environ.get("HIBANA_TG_LONG_WIN", "4096"))
 _LONG_THINK_K = int(os.environ.get("HIBANA_TG_LONG_THINK_K", "4"))
 _LONG_THINK_HARD_K = int(os.environ.get("HIBANA_TG_LONG_THINK_HARD_K", "6"))
 _LONG_THINK_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58"))
-_LONG_VIS_K = int(os.environ.get("HIBANA_TG_LONG_VIS_K", "3"))
-_LONG_VIS_HARD_K = int(os.environ.get("HIBANA_TG_LONG_VIS_HARD_K", "4"))
-_LONG_VIS_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_VIS_NOV_MAX", "0.58"))
+_LONG_VIS_N = int(os.environ.get("HIBANA_TG_LONG_VIS_N", os.environ.get("HIBANA_TG_LONG_N", "64")))
+_LONG_VIS_K = int(os.environ.get("HIBANA_TG_LONG_VIS_K", "8"))
+_LONG_VIS_HARD_K = int(os.environ.get("HIBANA_TG_LONG_VIS_HARD_K", "12"))
+_LONG_VIS_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_VIS_NOV_MAX", "0.30"))
 
 _SHORT_N = int(os.environ.get("HIBANA_TG_SHORT_N", "10"))
 _SHORT_WIN = int(os.environ.get("HIBANA_TG_SHORT_WIN", "512"))
+_SHORT_VIS_WIN = int(os.environ.get("HIBANA_TG_SHORT_VIS_WIN", os.environ.get("HIBANA_TG_SHORT_WIN", "256")))
 _SHORT_THINK_K = int(os.environ.get("HIBANA_TG_SHORT_THINK_K", "8"))
-_SHORT_VIS_K = int(os.environ.get("HIBANA_TG_SHORT_VIS_K", "6"))
+_SHORT_VIS_K = int(os.environ.get("HIBANA_TG_SHORT_VIS_K", "7"))
 _SHORT_NOVELTY_MAX = float(os.environ.get("HIBANA_TG_NOVELTY_MAX", "0.45"))
 _SHORT_HARD_K = int(os.environ.get("HIBANA_TG_SHORT_HARD_K", "12"))
 _SHORT_HARD_NOV_MAX = float(os.environ.get("HIBANA_TG_SHORT_HARD_NOV_MAX", "0.65"))
@@ -139,6 +141,10 @@ class _PhaseWindow:
             return self._push_and_check_code(tokens)
 
         is_think = mode == "think"
+        # Distinct URLs can repeat a long stem. Count a longer visible pattern
+        # and require short-pattern repeats to be closer together.
+        long_n = _LONG_N if is_think else _LONG_VIS_N
+        short_win = _SHORT_WIN if is_think else _SHORT_VIS_WIN
         long_k = _LONG_THINK_K if is_think else _LONG_VIS_K
         long_hard_k = _LONG_THINK_HARD_K if is_think else _LONG_VIS_HARD_K
         long_nov_max = _LONG_THINK_NOV_MAX if is_think else _LONG_VIS_NOV_MAX
@@ -152,8 +158,8 @@ class _PhaseWindow:
             self.pos += 1
             blen = len(self.buf)
 
-            if blen >= _LONG_N:
-                gram = tuple(self.buf[-_LONG_N:])
+            if blen >= long_n:
+                gram = tuple(self.buf[-long_n:])
                 dq = self.long_occ.get(gram)
                 if dq is None:
                     dq = collections.deque()
@@ -161,14 +167,14 @@ class _PhaseWindow:
                 cutoff = t - _LONG_WIN
                 while dq and dq[0] < cutoff:
                     dq.popleft()
-                if not dq or t - dq[-1] >= _LONG_N:
+                if not dq or t - dq[-1] >= long_n:
                     dq.append(t)
                     cnt = len(dq)
                     if triggered is None:
                         if cnt >= long_hard_k:
-                            triggered = f"long_n{_LONG_N}_k{cnt}"
+                            triggered = f"long_n{long_n}_k{cnt}"
                         elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
-                            triggered = f"long_lownov_n{_LONG_N}_k{cnt}"
+                            triggered = f"long_lownov_n{long_n}_k{cnt}"
 
             if blen >= _SHORT_N:
                 gram = tuple(self.buf[-_SHORT_N:])
@@ -176,7 +182,7 @@ class _PhaseWindow:
                 if dq is None:
                     dq = collections.deque()
                     self.short_occ[gram] = dq
-                cutoff = t - _SHORT_WIN
+                cutoff = t - short_win
                 while dq and dq[0] < cutoff:
                     dq.popleft()
                 if not dq or t - dq[-1] >= _SHORT_N:
@@ -191,12 +197,13 @@ class _PhaseWindow:
         if len(self.buf) > _LONG_WIN + 512:
             self.buf = self.buf[-_LONG_WIN:]
             lcut = self.pos - _LONG_WIN
-            scut = self.pos - _SHORT_WIN
+            scut = self.pos - short_win
             self.long_occ = {k: v for k, v in self.long_occ.items() if v and v[-1] >= lcut}
             self.short_occ = {k: v for k, v in self.short_occ.items() if v and v[-1] >= scut}
 
         if triggered is None and self.pos >= 64:
-            p = self._tail_periodic(min_reps=(8 if is_think else 6), min_p1_reps=32, min_span_tokens=64)
+            # A requested six-line copy can look periodic even after its last line.
+            p = self._tail_periodic(min_reps=(8 if is_think else 7), min_p1_reps=32, min_span_tokens=64)
             if p:
                 triggered = f"periodic_p{p}"
         return triggered
@@ -342,37 +349,12 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
     seg: list[int] = []
 
     def _cur_ctx() -> tuple[str, str]:
-        if st.in_tool_call:
-            return "code", "tool_call"
         if st.in_code_fence:
             return "code", "code_fence"
         return "prose", "prose"
 
     for tok in tokens:
-        if tok == _TOOL_OPEN_ID and not st.in_tool_call:
-            if seg:
-                mode, ctx = _cur_ctx()
-                rep = st.win.push_and_check(seg, mode=mode)
-                seg.clear()
-                if rep is not None:
-                    return rep, ctx
-            st.in_tool_call = True
-            st.in_code_fence = False
-            st.win = _PhaseWindow()
-            continue
-
-        if tok == _TOOL_CLOSE_ID and st.in_tool_call:
-            if seg:
-                rep = st.win.push_and_check(seg, mode="code")
-                seg.clear()
-                if rep is not None:
-                    return rep, "tool_call"
-            st.in_tool_call = False
-            st.in_code_fence = False
-            st.win = _PhaseWindow()
-            continue
-
-        if not st.in_tool_call and tok in _FENCE_IDS:
+        if tok in _FENCE_IDS:
             if seg:
                 mode, ctx = _cur_ctx()
                 rep = st.win.push_and_check(seg, mode=mode)
@@ -394,6 +376,23 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
     return None, ctx
 
 
+def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
+    for tok in tokens:
+        if tok == _TOOL_OPEN_ID:
+            st.in_tool_call = True
+            st.in_code_fence = False
+            st.win = _PhaseWindow()
+        elif tok == _TOOL_CLOSE_ID:
+            st.in_tool_call = False
+            st.win = _PhaseWindow()
+        if st.phase == "think":
+            st.think_tokens += 1
+            if tok == _CLOSE_ID and not st.in_tool_call:
+                st.phase = "visible"
+        else:
+            st.vis_tokens += 1
+
+
 def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
     enabled = _ENABLED if enabled_override is None else enabled_override
     if not enabled or not emitted:
@@ -403,8 +402,16 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     if st is None:
         st = _GuardState(_detect_starts_in_think(r, emitted))
         r._tg_v2 = st
+        # Prefill can emit the first token before the speculative guard runs.
+        initial = getattr(r, "output_ids", ()) or ()
+        if _TOOL_OPEN_ID in initial:
+            _track_tool_round(st, initial)
 
     if st.stopped:
+        return emitted
+
+    if st.in_tool_call or _TOOL_OPEN_ID in emitted:
+        _track_tool_round(st, emitted)
         return emitted
 
     params = getattr(r, "params", None)
