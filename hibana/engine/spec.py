@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from hibana.engine import think_close
 from hibana.engine.think_guard import (
-    _CLOSE_ID as _TG_CLOSE_ID,
+    close_id as _tg_close_id,
     apply_think_guard as _apply_think_guard,
     think_close_bias as _think_close_bias,
 )
@@ -690,7 +690,7 @@ class SpecDecoder:
                             continue
                         _tb = _think_close_bias(_req)
                         if _tb > 0.0:
-                            z[_i, :, _TG_CLOSE_ID].add_(_tb)
+                            z[_i, :, _tg_close_id()].add_(_tb)
             if (proposal.probabilities is None) == (proposal.support is None):  # point masses, or a sparse law on its support
                 batched = verify_batch(y, z, [r.params for r in reqs], [r.generator for r in reqs], proposal.probabilities, proposal.support,
                                        rng=[[r.rng_seed, o] for r, o in zip(reqs, sampling_rng.offsets(reqs, sampling_rng.VERIFY))])

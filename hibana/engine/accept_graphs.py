@@ -35,7 +35,7 @@ from __future__ import annotations
 from hibana import fork
 
 from hibana.engine.think_guard import (
-    _CLOSE_ID as _TG_CLOSE_ID,
+    close_id as _tg_close_id,
     apply_think_guard as _apply_think_guard,
     think_close_bias as _think_close_bias,
 )
@@ -138,7 +138,7 @@ class AcceptGraphs:
         logits = vst["logits"][:b * s].view(b, s, -1)
         if fork.arith():  # recipe 0004's </think> bias; upstream (standard) has none
             with torch.inference_mode():
-                logits[:, :, _TG_CLOSE_ID].add_(st["think_bias"])
+                logits[:, :, _tg_close_id()].add_(st["think_bias"])
         values, index = logits.topk(SAMPLED_CANDIDATES, dim=-1)
         y = st["y"]
         accepted, correction, flags, fit = verify_candidates(values, index, y, st["params"], st["rng"], st["q"], st["support"])

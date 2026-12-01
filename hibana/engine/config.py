@@ -105,6 +105,17 @@ def _str(env: Mapping[str, str], name: str, default: str | None = None) -> str |
     return default if value in (None, "") else value
 
 
+def _float(env: Mapping[str, str], name: str, default: float) -> float:
+    value = env.get(name)
+    return default if value in (None, "") else float(value)
+
+
+def _ids(env: Mapping[str, str], name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Token ids, comma-separated; an empty value is no ids."""
+    value = env.get(name)
+    return default if value is None else tuple(int(x) for x in value.split(",") if x.strip())
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     # --- target and files
@@ -174,6 +185,49 @@ class EngineConfig:
     verify_attention: str = "auto"            # HIBANA_VERIFY_ATTENTION: auto (kernels/csrc/verify_attn.cu where the 27B's NVFP4 cache qualifies) | fa2 (FlashInfer)
     kv_format: str = "fp8"                    # HIBANA_KV_FORMAT: fp8 | nvfp4 (4.5 bits a value) | sim-fp4, sim-k8v4, sim-bf16 (accuracy screens; kernels/kv_fp4.py)
     kv_pool_tokens: int | None = None         # HIBANA_KV_POOL_TOKENS: a fixed KV pool size, e.g. to compare the SSD tier on and off; unset: planned
+    # --- the think guard (engine/think_guard.py: the fork's; read through think_guard's constants, resolved at first use)
+    think_guard: bool = False                 # HIBANA_THINK_GUARD: the thinking budget and the repetition guard (the fork's arithmetic group only)
+    think_open_id: int = 248068               # HIBANA_THINK_OPEN_ID: the <think> token
+    think_close_id: int = 248069              # HIBANA_THINK_CLOSE_ID: the </think> token (the guard, the </think> mask and the soft bias)
+    think_eos_id: int = 248046                # HIBANA_THINK_EOS_ID: the stop token written over a visible loop when the request names none
+    tool_open_id: int = 248058                # HIBANA_TOOL_OPEN_ID: the <tool_call> token
+    tool_close_id: int = 248059               # HIBANA_TOOL_CLOSE_ID: the </tool_call> token
+    code_fence_ids: tuple[int, ...] = (71093, 52451)  # HIBANA_CODE_FENCE_IDS: the ``` tokens, comma-separated
+    think_budget_frac: float = 0.75           # HIBANA_THINK_BUDGET_FRAC: the thinking budget as a share of max_tokens
+    think_max_tokens: int = 24576             # HIBANA_THINK_MAX_TOKENS: the thinking budget's cap
+    think_budget_grace: int = 48              # HIBANA_THINK_BUDGET_GRACE: tokens a budget close waits for a line or sentence end
+    think_guard_log: bool = True              # HIBANA_THINK_GUARD_LOG=0: no stderr line per guard action
+    think_soft_bias: float = 0.0              # HIBANA_THINK_SOFT_BIAS: the progressive </think> logit bias's first plateau (0: off; the fork's arithmetic group only)
+    think_soft_firm_bias: float = 16.0        # HIBANA_THINK_SOFT_FIRM_BIAS: the bias at the end of its second ramp
+    think_soft_start: int = 3584              # HIBANA_THINK_SOFT_START: thinking tokens before the bias starts (at most)
+    think_soft_end: int = 8192                # HIBANA_THINK_SOFT_END: thinking tokens at the first plateau (at most)
+    think_soft_firm_end: int = 12288          # HIBANA_THINK_SOFT_FIRM_END: thinking tokens at the firm bias (at most)
+    think_soft_start_frac: float = 0.25       # HIBANA_THINK_SOFT_START_FRAC: the same three points as shares of max_tokens
+    think_soft_end_frac: float = 0.50         # HIBANA_THINK_SOFT_END_FRAC
+    think_soft_firm_frac: float = 0.68        # HIBANA_THINK_SOFT_FIRM_FRAC
+    tg_long_n: int = 24                       # HIBANA_TG_LONG_N: the long repeated pattern's length in thinking
+    tg_long_win: int = 4096                   # HIBANA_TG_LONG_WIN: the window its repeats are counted in
+    tg_long_think_k: int = 4                  # HIBANA_TG_LONG_THINK_K: repeats that close thinking at low novelty
+    tg_long_think_hard_k: int = 6             # HIBANA_TG_LONG_THINK_HARD_K: repeats that close it at any novelty
+    tg_long_think_nov_max: float = 0.58       # HIBANA_TG_LONG_THINK_NOV_MAX: the novelty ratio under which the lower count acts
+    tg_long_vis_n: int = 64                   # HIBANA_TG_LONG_VIS_N, else HIBANA_TG_LONG_N: the long pattern's length in visible text
+    tg_long_vis_k: int = 8                    # HIBANA_TG_LONG_VIS_K
+    tg_long_vis_hard_k: int = 12              # HIBANA_TG_LONG_VIS_HARD_K
+    tg_long_vis_nov_max: float = 0.30         # HIBANA_TG_LONG_VIS_NOV_MAX
+    tg_short_n: int = 10                      # HIBANA_TG_SHORT_N: the short repeated pattern's length
+    tg_short_win: int = 512                   # HIBANA_TG_SHORT_WIN: the window its repeats are counted in, in thinking
+    tg_short_vis_win: int = 256               # HIBANA_TG_SHORT_VIS_WIN, else HIBANA_TG_SHORT_WIN: the same in visible text
+    tg_short_think_k: int = 8                 # HIBANA_TG_SHORT_THINK_K
+    tg_short_vis_k: int = 7                   # HIBANA_TG_SHORT_VIS_K
+    tg_novelty_max: float = 0.45              # HIBANA_TG_NOVELTY_MAX: the novelty ratio under which the short counts act
+    tg_short_hard_k: int = 12                 # HIBANA_TG_SHORT_HARD_K (thinking: 4 more)
+    tg_short_hard_nov_max: float = 0.65       # HIBANA_TG_SHORT_HARD_NOV_MAX
+    tg_code_long_n: int = 64                  # HIBANA_TG_CODE_LONG_N: the repeated pattern's length inside a code fence
+    tg_code_long_win: int = 2048              # HIBANA_TG_CODE_LONG_WIN
+    tg_code_long_k: int = 6                   # HIBANA_TG_CODE_LONG_K
+    tg_code_novelty_max: float = 0.25         # HIBANA_TG_CODE_NOVELTY_MAX
+    tg_code_periodic_reps: int = 12           # HIBANA_TG_CODE_PERIODIC_REPS: repeats of one unit that stop a code loop
+    tg_code_periodic_p1_reps: int = 64        # HIBANA_TG_CODE_PERIODIC_P1_REPS: the same for one repeated token
     # --- traces
     traces: str | None = None                 # HIBANA_TRACES
     traces_max_mib: int = 32768               # HIBANA_TRACES_MAX_MIB
@@ -275,6 +329,48 @@ class EngineConfig:
             kv_format=_str(e, "HIBANA_KV_FORMAT", "fp8"),
             verify_attention=_str(e, "HIBANA_VERIFY_ATTENTION", "auto"),
             kv_pool_tokens=_int(e, "HIBANA_KV_POOL_TOKENS", 0) or None,
+            think_guard=_flag(e, "HIBANA_THINK_GUARD"),
+            think_open_id=_int(e, "HIBANA_THINK_OPEN_ID", 248068),
+            think_close_id=_int(e, "HIBANA_THINK_CLOSE_ID", 248069),
+            think_eos_id=_int(e, "HIBANA_THINK_EOS_ID", 248046),
+            tool_open_id=_int(e, "HIBANA_TOOL_OPEN_ID", 248058),
+            tool_close_id=_int(e, "HIBANA_TOOL_CLOSE_ID", 248059),
+            code_fence_ids=_ids(e, "HIBANA_CODE_FENCE_IDS", (71093, 52451)),
+            think_budget_frac=_float(e, "HIBANA_THINK_BUDGET_FRAC", 0.75),
+            think_max_tokens=_int(e, "HIBANA_THINK_MAX_TOKENS", 24576),
+            think_budget_grace=_int(e, "HIBANA_THINK_BUDGET_GRACE", 48),
+            think_guard_log=e.get("HIBANA_THINK_GUARD_LOG", "1") != "0",
+            think_soft_bias=_float(e, "HIBANA_THINK_SOFT_BIAS", 0.0),
+            think_soft_firm_bias=_float(e, "HIBANA_THINK_SOFT_FIRM_BIAS", 16.0),
+            think_soft_start=_int(e, "HIBANA_THINK_SOFT_START", 3584),
+            think_soft_end=_int(e, "HIBANA_THINK_SOFT_END", 8192),
+            think_soft_firm_end=_int(e, "HIBANA_THINK_SOFT_FIRM_END", 12288),
+            think_soft_start_frac=_float(e, "HIBANA_THINK_SOFT_START_FRAC", 0.25),
+            think_soft_end_frac=_float(e, "HIBANA_THINK_SOFT_END_FRAC", 0.50),
+            think_soft_firm_frac=_float(e, "HIBANA_THINK_SOFT_FIRM_FRAC", 0.68),
+            tg_long_n=_int(e, "HIBANA_TG_LONG_N", 24),
+            tg_long_win=_int(e, "HIBANA_TG_LONG_WIN", 4096),
+            tg_long_think_k=_int(e, "HIBANA_TG_LONG_THINK_K", 4),
+            tg_long_think_hard_k=_int(e, "HIBANA_TG_LONG_THINK_HARD_K", 6),
+            tg_long_think_nov_max=_float(e, "HIBANA_TG_LONG_THINK_NOV_MAX", 0.58),
+            tg_long_vis_n=_int(e, "HIBANA_TG_LONG_VIS_N", _int(e, "HIBANA_TG_LONG_N", 64)),
+            tg_long_vis_k=_int(e, "HIBANA_TG_LONG_VIS_K", 8),
+            tg_long_vis_hard_k=_int(e, "HIBANA_TG_LONG_VIS_HARD_K", 12),
+            tg_long_vis_nov_max=_float(e, "HIBANA_TG_LONG_VIS_NOV_MAX", 0.30),
+            tg_short_n=_int(e, "HIBANA_TG_SHORT_N", 10),
+            tg_short_win=_int(e, "HIBANA_TG_SHORT_WIN", 512),
+            tg_short_vis_win=_int(e, "HIBANA_TG_SHORT_VIS_WIN", _int(e, "HIBANA_TG_SHORT_WIN", 256)),
+            tg_short_think_k=_int(e, "HIBANA_TG_SHORT_THINK_K", 8),
+            tg_short_vis_k=_int(e, "HIBANA_TG_SHORT_VIS_K", 7),
+            tg_novelty_max=_float(e, "HIBANA_TG_NOVELTY_MAX", 0.45),
+            tg_short_hard_k=_int(e, "HIBANA_TG_SHORT_HARD_K", 12),
+            tg_short_hard_nov_max=_float(e, "HIBANA_TG_SHORT_HARD_NOV_MAX", 0.65),
+            tg_code_long_n=_int(e, "HIBANA_TG_CODE_LONG_N", 64),
+            tg_code_long_win=_int(e, "HIBANA_TG_CODE_LONG_WIN", 2048),
+            tg_code_long_k=_int(e, "HIBANA_TG_CODE_LONG_K", 6),
+            tg_code_novelty_max=_float(e, "HIBANA_TG_CODE_NOVELTY_MAX", 0.25),
+            tg_code_periodic_reps=_int(e, "HIBANA_TG_CODE_PERIODIC_REPS", 12),
+            tg_code_periodic_p1_reps=_int(e, "HIBANA_TG_CODE_PERIODIC_P1_REPS", 64),
             traces=_str(e, "HIBANA_TRACES"),
             traces_max_mib=_int(e, "HIBANA_TRACES_MAX_MIB", 32768),
             trace_confidence=_flag(e, "HIBANA_TRACE_CONFIDENCE"),

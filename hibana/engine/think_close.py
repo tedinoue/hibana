@@ -13,7 +13,17 @@ from __future__ import annotations
 
 import torch
 
-from hibana.engine.think_guard import _CLOSE_ID as CLOSE_ID, _OPEN_ID as OPEN_ID
+from hibana.engine.think_guard import think_ids as _think_ids
+
+
+def __getattr__(name: str):
+    """CLOSE_ID and OPEN_ID as other modules read them (`think_close.CLOSE_ID`): the installed config's ids
+    (HIBANA_THINK_CLOSE_ID, HIBANA_THINK_OPEN_ID), read at use. The functions below take them the same way."""
+    if name == "CLOSE_ID":
+        return _think_ids()[1]
+    if name == "OPEN_ID":
+        return _think_ids()[0]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # The turn-ending stop tokens (im_end, endoftext): never legal inside thinking.
 # Masking only the close id routes quote-intent into EOS, which the think
@@ -27,6 +37,7 @@ ACTIVE = False  # install() ran: the parser reads </think> by token id, else by 
 def applies(tok) -> bool:
     """True when this tokenizer's CLOSE_ID is the </think> token (Qwen family). Inkling and other
     tokenizers give that id another meaning, so the mask must stay off there (Cal's port, 2026-11-28)."""
+    CLOSE_ID = _think_ids()[1]
     return tok._tok.id_to_token(CLOSE_ID) == "</think>"  # None past the vocabulary; an API change raises, not hides
 
 
@@ -95,6 +106,7 @@ def think_open(r, decode=None) -> bool:
 
 
 def _detect(r, decode) -> bool:
+    OPEN_ID, CLOSE_ID = _think_ids()
     prompt = getattr(r, "prompt_ids", None) or ()
     tail = prompt[-32:]
     last_open = last_close = -1
@@ -115,6 +127,7 @@ def _detect(r, decode) -> bool:
 
 def note(r, token: int) -> None:
     """Track thinking state from each emitted token (Request.push)."""
+    OPEN_ID, CLOSE_ID = _think_ids()
     if token == CLOSE_ID:
         r._think_open = False
     elif token == OPEN_ID and len(getattr(r, "output_ids", ())) <= 1:
@@ -151,6 +164,7 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
     is each row's input token, the token the row's prediction follows. Rows past
     a drafted close are already out of thinking. A close is legal only after a
     newline-ending token outside an open code fence. Returns True when applied."""
+    CLOSE_ID = _think_ids()[1]
     if nl is None or CLOSE_ID >= logits.shape[-1]:
         return False
     flags = _flags(requests, decode)
@@ -188,6 +202,7 @@ def sample(logits, requests, prev_ids, nl, decode=None, fence_par_flags=None) ->
     """Mask CLOSE_ID in logits [b, V] for one position per request; `prev_ids`
     are the host-side tokens each prediction follows (last output or prompt id).
     `fence_par_flags` are the requests' fence parities (1: inside an open fence)."""
+    CLOSE_ID = _think_ids()[1]
     if nl is None or CLOSE_ID >= logits.shape[-1]:
         return False
     flags = _flags(requests, decode)

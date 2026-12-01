@@ -23,71 +23,108 @@ from __future__ import annotations
 
 import collections
 import dataclasses
-import os
 import sys
 
 from hibana import fork  # noqa: E402  (upstream, HIBANA_FORK=off, has no think guard)
+from hibana.engine.config import current
 
-_ENABLED = fork.arith() and os.environ.get("HIBANA_THINK_GUARD", "0") == "1"
-_OPEN_ID = int(os.environ.get("HIBANA_THINK_OPEN_ID", "248068"))
-_CLOSE_ID = int(os.environ.get("HIBANA_THINK_CLOSE_ID", "248069"))
-_EOS_ID = int(os.environ.get("HIBANA_THINK_EOS_ID", "248046"))
-_TOOL_OPEN_ID = int(os.environ.get("HIBANA_TOOL_OPEN_ID", "248058"))
-_TOOL_CLOSE_ID = int(os.environ.get("HIBANA_TOOL_CLOSE_ID", "248059"))
-_FENCE_IDS = frozenset(
-    int(x)
-    for x in os.environ.get("HIBANA_CODE_FENCE_IDS", "71093,52451").split(",")
-    if x.strip()
-)
-_BOUNDARY_IDS = frozenset((198, 271, 13))  # '\n', '\n\n', '.'
-_NL2_ID = 271  # '\n\n'
+_CFG = None  # the EngineConfig the constants below were resolved from (None: not yet)
 
-_BUDGET_FRAC = float(os.environ.get("HIBANA_THINK_BUDGET_FRAC", "0.75"))
-_ABS_MAX_THINK = int(os.environ.get("HIBANA_THINK_MAX_TOKENS", "24576"))
-_BUDGET_GRACE = int(os.environ.get("HIBANA_THINK_BUDGET_GRACE", "48"))
-_LOG = os.environ.get("HIBANA_THINK_GUARD_LOG", "1") != "0"
 
-# Progressive soft-landing </think> bias parameters (Issue 2 + Issue 3 fix; 0.0 = off)
-# Two-stage smooth ramp:
-#   [0 .. t_start]:         0.0 (100% bit-exact, zero KL delta, normal tasks untouched)
-#   [t_start .. t_mid]:     0.0 -> _SOFT_BIAS_MAX (gentle paragraph-boundary nudge)
-#   [t_mid .. t_firm]:      _SOFT_BIAS_MAX -> _SOFT_FIRM_BIAS (ensures clean natural close before budget cap)
-_SOFT_BIAS_MAX = float(os.environ.get("HIBANA_THINK_SOFT_BIAS", "0.0") or "0.0") if fork.arith() else 0.0
-_SOFT_FIRM_BIAS = float(os.environ.get("HIBANA_THINK_SOFT_FIRM_BIAS", "16.0") or "16.0")
-_SOFT_START_ABS = int(os.environ.get("HIBANA_THINK_SOFT_START", "3584") or "3584")
-_SOFT_END_ABS = int(os.environ.get("HIBANA_THINK_SOFT_END", "8192") or "8192")
-_SOFT_FIRM_ABS = int(os.environ.get("HIBANA_THINK_SOFT_FIRM_END", "12288") or "12288")
-_SOFT_START_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_START_FRAC", "0.25") or "0.25")
-_SOFT_END_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_END_FRAC", "0.50") or "0.50")
-_SOFT_FIRM_FRAC = float(os.environ.get("HIBANA_THINK_SOFT_FIRM_FRAC", "0.68") or "0.68")
+def _resolve() -> None:
+    """Set this module's constants from the installed EngineConfig (engine/config.py reads the HIBANA_* variables,
+    once). Not at import: the harnesses import the engine before they install an arm's environment (hibana/fork.py).
+    `apply_think_guard`, `think_close_bias` and the id accessors below call this when the installed config is not the
+    one resolved from, so the first use, and the first use after another config is installed, see that config."""
+    global _CFG, _ENABLED, _OPEN_ID, _CLOSE_ID, _EOS_ID, _TOOL_OPEN_ID, _TOOL_CLOSE_ID, _FENCE_IDS, _BOUNDARY_IDS
+    global _NL2_ID, _BUDGET_FRAC, _ABS_MAX_THINK, _BUDGET_GRACE, _LOG, _SOFT_BIAS_MAX, _SOFT_FIRM_BIAS
+    global _SOFT_START_ABS, _SOFT_END_ABS, _SOFT_FIRM_ABS, _SOFT_START_FRAC, _SOFT_END_FRAC, _SOFT_FIRM_FRAC, _LONG_N
+    global _LONG_WIN, _LONG_THINK_K, _LONG_THINK_HARD_K, _LONG_THINK_NOV_MAX, _LONG_VIS_N, _LONG_VIS_K
+    global _LONG_VIS_HARD_K, _LONG_VIS_NOV_MAX, _SHORT_N, _SHORT_WIN, _SHORT_VIS_WIN, _SHORT_THINK_K, _SHORT_VIS_K
+    global _SHORT_NOVELTY_MAX, _SHORT_HARD_K, _SHORT_HARD_NOV_MAX, _CODE_LONG_N, _CODE_LONG_WIN, _CODE_LONG_K
+    global _CODE_NOVELTY_MAX, _CODE_PERIODIC_REPS, _CODE_PERIODIC_P1_REPS
+    c = current()
+    _ENABLED = fork.arith() and c.think_guard
+    _OPEN_ID = c.think_open_id
+    _CLOSE_ID = c.think_close_id
+    _EOS_ID = c.think_eos_id
+    _TOOL_OPEN_ID = c.tool_open_id
+    _TOOL_CLOSE_ID = c.tool_close_id
+    _FENCE_IDS = frozenset(c.code_fence_ids)
+    _BOUNDARY_IDS = frozenset((198, 271, 13))  # '\n', '\n\n', '.'
+    _NL2_ID = 271  # '\n\n'
 
-# Prose & thinking n-gram parameters
-_LONG_N = int(os.environ.get("HIBANA_TG_LONG_N", "24"))
-_LONG_WIN = int(os.environ.get("HIBANA_TG_LONG_WIN", "4096"))
-_LONG_THINK_K = int(os.environ.get("HIBANA_TG_LONG_THINK_K", "4"))
-_LONG_THINK_HARD_K = int(os.environ.get("HIBANA_TG_LONG_THINK_HARD_K", "6"))
-_LONG_THINK_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_THINK_NOV_MAX", "0.58"))
-_LONG_VIS_N = int(os.environ.get("HIBANA_TG_LONG_VIS_N", os.environ.get("HIBANA_TG_LONG_N", "64")))
-_LONG_VIS_K = int(os.environ.get("HIBANA_TG_LONG_VIS_K", "8"))
-_LONG_VIS_HARD_K = int(os.environ.get("HIBANA_TG_LONG_VIS_HARD_K", "12"))
-_LONG_VIS_NOV_MAX = float(os.environ.get("HIBANA_TG_LONG_VIS_NOV_MAX", "0.30"))
+    _BUDGET_FRAC = c.think_budget_frac
+    _ABS_MAX_THINK = c.think_max_tokens
+    _BUDGET_GRACE = c.think_budget_grace
+    _LOG = c.think_guard_log
 
-_SHORT_N = int(os.environ.get("HIBANA_TG_SHORT_N", "10"))
-_SHORT_WIN = int(os.environ.get("HIBANA_TG_SHORT_WIN", "512"))
-_SHORT_VIS_WIN = int(os.environ.get("HIBANA_TG_SHORT_VIS_WIN", os.environ.get("HIBANA_TG_SHORT_WIN", "256")))
-_SHORT_THINK_K = int(os.environ.get("HIBANA_TG_SHORT_THINK_K", "8"))
-_SHORT_VIS_K = int(os.environ.get("HIBANA_TG_SHORT_VIS_K", "7"))
-_SHORT_NOVELTY_MAX = float(os.environ.get("HIBANA_TG_NOVELTY_MAX", "0.45"))
-_SHORT_HARD_K = int(os.environ.get("HIBANA_TG_SHORT_HARD_K", "12"))
-_SHORT_HARD_NOV_MAX = float(os.environ.get("HIBANA_TG_SHORT_HARD_NOV_MAX", "0.65"))
+    # Progressive soft-landing </think> bias parameters (Issue 2 + Issue 3 fix; 0.0 = off)
+    # Two-stage smooth ramp:
+    #   [0 .. t_start]:         0.0 (100% bit-exact, zero KL delta, normal tasks untouched)
+    #   [t_start .. t_mid]:     0.0 -> _SOFT_BIAS_MAX (gentle paragraph-boundary nudge)
+    #   [t_mid .. t_firm]:      _SOFT_BIAS_MAX -> _SOFT_FIRM_BIAS (ensures clean natural close before budget cap)
+    _SOFT_BIAS_MAX = c.think_soft_bias if fork.arith() else 0.0
+    _SOFT_FIRM_BIAS = c.think_soft_firm_bias
+    _SOFT_START_ABS = c.think_soft_start
+    _SOFT_END_ABS = c.think_soft_end
+    _SOFT_FIRM_ABS = c.think_soft_firm_end
+    _SOFT_START_FRAC = c.think_soft_start_frac
+    _SOFT_END_FRAC = c.think_soft_end_frac
+    _SOFT_FIRM_FRAC = c.think_soft_firm_frac
 
-# Strict code / tool-call degenerate-loop parameters
-_CODE_LONG_N = int(os.environ.get("HIBANA_TG_CODE_LONG_N", "64"))
-_CODE_LONG_WIN = int(os.environ.get("HIBANA_TG_CODE_LONG_WIN", "2048"))
-_CODE_LONG_K = int(os.environ.get("HIBANA_TG_CODE_LONG_K", "6"))
-_CODE_NOVELTY_MAX = float(os.environ.get("HIBANA_TG_CODE_NOVELTY_MAX", "0.25"))
-_CODE_PERIODIC_REPS = int(os.environ.get("HIBANA_TG_CODE_PERIODIC_REPS", "12"))
-_CODE_PERIODIC_P1_REPS = int(os.environ.get("HIBANA_TG_CODE_PERIODIC_P1_REPS", "64"))
+    # Prose & thinking n-gram parameters
+    _LONG_N = c.tg_long_n
+    _LONG_WIN = c.tg_long_win
+    _LONG_THINK_K = c.tg_long_think_k
+    _LONG_THINK_HARD_K = c.tg_long_think_hard_k
+    _LONG_THINK_NOV_MAX = c.tg_long_think_nov_max
+    _LONG_VIS_N = c.tg_long_vis_n
+    _LONG_VIS_K = c.tg_long_vis_k
+    _LONG_VIS_HARD_K = c.tg_long_vis_hard_k
+    _LONG_VIS_NOV_MAX = c.tg_long_vis_nov_max
+
+    _SHORT_N = c.tg_short_n
+    _SHORT_WIN = c.tg_short_win
+    _SHORT_VIS_WIN = c.tg_short_vis_win
+    _SHORT_THINK_K = c.tg_short_think_k
+    _SHORT_VIS_K = c.tg_short_vis_k
+    _SHORT_NOVELTY_MAX = c.tg_novelty_max
+    _SHORT_HARD_K = c.tg_short_hard_k
+    _SHORT_HARD_NOV_MAX = c.tg_short_hard_nov_max
+
+    # Strict code / tool-call degenerate-loop parameters
+    _CODE_LONG_N = c.tg_code_long_n
+    _CODE_LONG_WIN = c.tg_code_long_win
+    _CODE_LONG_K = c.tg_code_long_k
+    _CODE_NOVELTY_MAX = c.tg_code_novelty_max
+    _CODE_PERIODIC_REPS = c.tg_code_periodic_reps
+    _CODE_PERIODIC_P1_REPS = c.tg_code_periodic_p1_reps
+
+    _CFG = c
+
+
+def __getattr__(name: str):
+    """A constant read from another module (tests) before the first use resolves them all."""
+    if _CFG is None and name.startswith("_") and not name.startswith("__"):
+        _resolve()
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def think_ids() -> tuple[int, int]:
+    """(<think>, </think>) token ids under the installed config: other modules read them here, at use, not by import."""
+    if current() is not _CFG:
+        _resolve()
+    return _OPEN_ID, _CLOSE_ID
+
+
+def close_id() -> int:
+    """</think>'s token id under the installed config."""
+    if current() is not _CFG:
+        _resolve()
+    return _CLOSE_ID
 
 
 class _PhaseWindow:
@@ -304,6 +341,8 @@ def _latch_exact(r) -> None:
 
 def think_close_bias(r) -> float:
     """Return the progressive </think> logit bias for request r (0.0 when inactive or below start threshold)."""
+    if current() is not _CFG:
+        _resolve()
     if _SOFT_BIAS_MAX <= 0.0:
         return 0.0
     params = getattr(r, "params", None)
@@ -395,6 +434,8 @@ def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
 
 
 def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
+    if current() is not _CFG:
+        _resolve()
     enabled = _ENABLED if enabled_override is None else enabled_override
     if not enabled or not emitted:
         return emitted

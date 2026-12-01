@@ -24,7 +24,7 @@ def test_think_close_bias_skips_greedy_rows_of_a_mixed_batch(monkeypatch):
     # sampled request must not get it either: its output would depend on its batch-mates.
     monkeypatch.setattr(fork, "arith", lambda: True)
     monkeypatch.setattr(spec_mod, "_think_close_bias", lambda r: 5.0)
-    monkeypatch.setattr(spec_mod, "_TG_CLOSE_ID", 4)
+    monkeypatch.setattr(spec_mod, "_tg_close_id", lambda: 4)
     pool = SimpleNamespace(ssm_all=torch.zeros((1, 2, 1)), conv_all=torch.zeros((1, 2, 1)), num_slots=2)
     ex = SimpleNamespace(state_pool=pool, kv_pool=SimpleNamespace(free_ids=lambda ids: None))
     ex.state = StateManager(ex.kv_pool, pool)
