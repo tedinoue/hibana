@@ -24,3 +24,11 @@ def test_no_overlap_keeps_the_old_concatenation():
     attended = torch.arange(1, 1001, dtype=torch.int32)
     guide = torch.tensor([10, 20, 30], dtype=torch.int32)
     assert torch.equal(guided_pages(attended, guide, 100, 0), torch.cat([guide, attended[-100:]]))
+
+
+def test_padding_entries_of_the_selection_are_dropped():
+    attended = torch.arange(1, 1001, dtype=torch.int32)
+    guide = torch.cat([torch.tensor([10, 20, 30], dtype=torch.int32), torch.full((48,), -1, dtype=torch.int32)])
+    out = guided_pages(attended, guide, 100, 0)
+    assert int(out.min()) >= 0  # a -1 page id would index before the draft KV pool
+    assert torch.equal(out, torch.cat([guide[:3], attended[-100:]]))

@@ -30,7 +30,7 @@ def guided_pages(attended: torch.Tensor, guide: torch.Tensor, local: int, first_
     recent = attended[-local:]
     if guide.dtype != recent.dtype:
         guide = guide.to(recent.dtype)
-    keep = ~torch.isin(guide, recent) & (guide != first_page)
+    keep = ~torch.isin(guide, recent) & (guide != first_page) & (guide >= 0)  # -1: the selection's padding
     return torch.cat([guide[keep], recent])
 
 
