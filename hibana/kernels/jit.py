@@ -62,7 +62,8 @@ def load(name, *, build_directory=None, **kwargs):
     # detected by the kernel lease check even if it runs in another container.
     fd = os.open(directory / ".hibana-build.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o666)
     with os.fdopen(fd, "rb") as stream:
-        print(f"torch extension {name}: checking build cache", flush=True)
+        if kwargs.get("verbose"):
+            print(f"torch extension {name}: checking build cache", flush=True)
         fcntl.flock(stream, fcntl.LOCK_EX)
         waiting = False
         while os.path.lexists(baton):
@@ -75,7 +76,6 @@ def load(name, *, build_directory=None, **kwargs):
                 print(f"torch extension {name}: waiting for live lock owner", flush=True)
                 waiting = True
             time.sleep(1)
-        kwargs["verbose"] = True
         # name by keyword, as every Hibana caller passes it (and as the unit tests' load stubs accept it)
         return torch_load(name=name, build_directory=str(directory), **kwargs)
 

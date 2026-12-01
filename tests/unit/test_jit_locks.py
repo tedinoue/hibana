@@ -1,5 +1,5 @@
 """Torch extension lock recovery (recipe patch 0009, as ported): an abandoned FileBaton is removed only when no
-process holds it, and every load logs the extension name first.
+process holds it. A load prints only when it removed a lock or waits for one, and passes the caller's `verbose` on.
 
 The probe cases follow the recipe's bench/forum-followups-20261129/kernel_probe_fixture.py.
 """
@@ -51,16 +51,26 @@ def _stub_torch_load(monkeypatch, calls):
     monkeypatch.setattr(cpp_extension, "load", lambda *, name, **kwargs: calls.append((name, kwargs)) or name)
 
 
-def test_load_logs_the_name_and_recovers_an_abandoned_lock(tmp_path, monkeypatch, capfd):
+def test_load_recovers_an_abandoned_lock_and_says_so(tmp_path, monkeypatch, capfd):
     calls = []
     _stub_torch_load(monkeypatch, calls)
     (tmp_path / "lock").touch()  # left by a compile killed mid-build
     assert jit.load(name="hibana_fixture_ext", sources=["x.cu"], verbose=False, build_directory=str(tmp_path)) == "hibana_fixture_ext"
     assert not (tmp_path / "lock").exists()
-    assert calls == [("hibana_fixture_ext", {"sources": ["x.cu"], "verbose": True, "build_directory": str(tmp_path)})]
-    out = capfd.readouterr().out
-    assert "torch extension hibana_fixture_ext: checking build cache" in out
-    assert "removed abandoned lock" in out
+    assert calls == [("hibana_fixture_ext", {"sources": ["x.cu"], "verbose": False, "build_directory": str(tmp_path)})]
+    assert capfd.readouterr().out.strip() == f"torch extension {tmp_path.name}: removed abandoned lock"
+
+
+def test_load_honours_the_callers_verbose_and_is_quiet_without_a_lock(tmp_path, monkeypatch, capfd):
+    # it forced verbose=True onto torch's load and printed a line for every load (outside review, 2026-12-01)
+    calls = []
+    _stub_torch_load(monkeypatch, calls)
+    jit.load(name="hibana_fixture_ext", verbose=False, build_directory=str(tmp_path))
+    jit.load(name="hibana_fixture_ext", build_directory=str(tmp_path))
+    assert capfd.readouterr().out == ""
+    jit.load(name="hibana_fixture_ext", verbose=True, build_directory=str(tmp_path))
+    assert "torch extension hibana_fixture_ext: checking build cache" in capfd.readouterr().out
+    assert [kwargs.get("verbose") for _, kwargs in calls] == [False, None, True]
 
 
 def test_load_waits_for_a_live_lock_owner(tmp_path, monkeypatch, capfd):
