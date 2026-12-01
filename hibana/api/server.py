@@ -642,6 +642,10 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             completion += len(out)
         usage = {"prompt_tokens": len(ids), "completion_tokens": completion, "total_tokens": len(ids) + completion,
                  "prompt_tokens_details": {"cached_tokens": primer.req.prefix_len}, "reasoning_tokens": reasoning_total}
+        stats = getattr(http.state, "log", None) if http is not None else None
+        if stats is not None:  # each _collect above (the primer's too) wrote this one line: report the request, as `usage` does
+            stats.update({"prompt_tokens": len(ids), "completion_tokens": completion, "cached_tokens": primer.req.prefix_len,
+                          "finish_reason": choices[0]["finish_reason"], "choices": n})
         return {"id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion", "created": int(time.time()),
                 "model": response_model, "choices": choices, "usage": usage}
 

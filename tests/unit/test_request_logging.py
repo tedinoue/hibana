@@ -192,3 +192,45 @@ def test_a_cancelled_request_is_logged_and_still_cancelled(monkeypatch):
         asyncio.run(RequestLogMiddleware(app)(scope, _receive, _send))
     lines = [json.loads(line) for line in out.getvalue().splitlines()]
     assert len(lines) == 1 and lines[0]["status"] == 200 and lines[0]["error"] == "CancelledError", lines
+
+
+def test_n_choices_log_the_whole_request_not_the_last_choice(monkeypatch, capsys):
+    # every choice, and the one-token primer, wrote the same line: it showed whichever finished last
+    from tests.unit.test_messages_api import decode, encode, render
+    monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+    outputs = ["x", "one", "two two", "three three three"]
+    reasons = ["length", "length", "stop", "stop"]
+
+    async def scenario():
+        submitted = []
+
+        async def submit(ids, params, media=()):
+            k = len(submitted)
+            submitted.append(ids)
+            out = encode(outputs[k])
+            queue = asyncio.Queue()
+            if k == 1:  # the first choice finishes after the others
+                asyncio.get_running_loop().call_later(0.2, queue.put_nowait, (out, True, reasons[k]))
+            else:
+                queue.put_nowait((out, True, reasons[k]))
+            return SimpleNamespace(queue=queue, req=_request(prompt_ids=list(ids), output_ids=out, prefix_len=7 if k == 0 else 1000,
+                                                             finish_reason=reasons[k]))
+
+        engine = SimpleNamespace(submit=AsyncMock(side_effect=submit), cancel=Mock(), healthy=True)
+        app = create_app(engine, SimpleNamespace(encode=encode, decode=decode), SimpleNamespace(render=render), {})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            response = await client.post("/v1/chat/completions", json={
+                "messages": [{"role": "user", "content": "count"}], "max_tokens": 16, "temperature": 0.7, "n": 3,
+                "chat_template_kwargs": {"enable_thinking": False}})
+            assert response.status_code == 200, response.text
+            return response.json()["usage"], [c["finish_reason"] for c in response.json()["choices"]]
+    usage, finish = asyncio.run(scenario())
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    total = sum(len(encode(text)) for text in outputs[1:])
+    assert usage["completion_tokens"] == total and len({len(encode(text)) for text in outputs}) == 4
+    assert line["completion_tokens"] == total, line  # the sum over the choices, as the response's usage reports it
+    assert line["prompt_tokens"] == usage["prompt_tokens"], line
+    assert line["cached_tokens"] == usage["prompt_tokens_details"]["cached_tokens"] == 7, line
+    assert line["finish_reason"] == finish[0] == "length" and line["choices"] == 3, line
