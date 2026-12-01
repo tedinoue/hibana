@@ -418,15 +418,15 @@ class Settings:
             env.pop(k, None)
         env.update(HIBANA_TARGET=self.target, HIBANA_PROFILE=self.profile, HIBANA_HF_CACHE=str(self.hf_cache),
                    HIBANA_RESULTS=str(self.results), HIBANA_MAX_CONTEXT=str(self.max_context))
+        from hibana.engine.config import fork_mode
+        # this arm's own HIBANA_FORK (overrides and env as resolved), not the calling process's: the gate and the
+        # in-process harnesses resolve an "off" arm and an "on" arm in one process
+        fork_on = fork_mode(self.values) == "on"
+        # the engine's fork.py derives the same from HIBANA_FORK and HIBANA_PROFILE; set it here, for every target and
+        # with the fork off too, so no value inherited from the caller's environment or a config file can differ
+        env["HIBANA_FORK_ARITH"] = "1" if fork_on and self.profile in ("fast", "throughput") else "0"
         if self.target == "flashnext":
             env["HIBANA_FLASHNEXT_CACHE"] = str(self.model_cache)
-            from hibana.engine.config import fork_mode
-            # this arm's own HIBANA_FORK (overrides and env as resolved), not the calling process's: the gate and the
-            # in-process harnesses resolve an "off" arm and an "on" arm in one process
-            fork_on = fork_mode(self.values) == "on"
-            if fork_on:
-                # the engine's fork.py derives the same from HIBANA_PROFILE; set it here so no inherited value can differ
-                env["HIBANA_FORK_ARITH"] = "1" if self.profile in ("fast", "throughput") else "0"
             if fork_on and env.get("HIBANA_PROPOSER") == "mtp":
                 # HIBANA_FORK=on, every profile, the DRAFT-SIDE group (values already set win): the distilled MTP head
                 # with its 3-bit experts and draft vocabulary (recipe 0004's TUNING=v1.1), and recipe 0005's

@@ -439,3 +439,12 @@ def test_max_queued_validation(env):
     assert resolve({**env, "HIBANA_MAX_QUEUED": "4096"}, "flashnext").get("HIBANA_MAX_QUEUED") == "4096"
     with pytest.raises(ValueError, match="HIBANA_MAX_QUEUED"):
         resolve({**env, "HIBANA_MAX_QUEUED": "-1"}, "flashnext")
+
+
+@pytest.mark.parametrize("target", ["flashnext", "27b"])
+def test_the_fork_off_arm_does_not_inherit_the_arithmetic_switch(env, tmp_path, target):
+    e = resolve({**env, "HIBANA_FORK": "off", "HIBANA_FORK_ARITH": "1"}, target, "fast").engine_env(tmp_path / "w3")
+    assert e.get("HIBANA_FORK_ARITH", "0") == "0"  # w3_gemm.cu reads "1" as the fork's arithmetic
+    (tmp_path / "file.env").write_text("HIBANA_FORK=off\nHIBANA_FORK_ARITH=1\n")
+    e = resolve({**env, "HIBANA_CONFIG_FILE": str(tmp_path / "file.env")}, target, "fast").engine_env(tmp_path / "w3")
+    assert e.get("HIBANA_FORK_ARITH", "0") == "0"
