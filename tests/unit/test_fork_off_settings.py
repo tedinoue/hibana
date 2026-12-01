@@ -33,3 +33,20 @@ def test_the_fp8_draft_kv_needs_the_fork(monkeypatch, capsys, draft, setting, dt
     layer._attention_setup(None, "mtp", torch.device("cpu"), target, None, "fp8", 4, 0)
     assert layer.kv.k["dtype"] is dtype and layer.attention.a[0] is dtype
     assert ("mtp draft kv: fp8" in capsys.readouterr().out) == (dtype is torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize("arith,setting,kept_fp8", [(True, r"_hc\.", 2), (True, None, 0), (False, r"_hc\.", 0)])
+def test_the_3bit_skip_list_needs_the_forks_arithmetic(monkeypatch, arith, setting, kept_fp8):
+    from hibana.model.flashnext.model import FlashNext
+    monkeypatch.setattr(fork, "arith", lambda: arith)
+    if setting is None:
+        monkeypatch.delenv("HIBANA_W3_SKIP_REGEX", raising=False)
+    else:
+        monkeypatch.setenv("HIBANA_W3_SKIP_REGEX", setting)
+    linears = {name: SimpleNamespace(shard=None, in_features=128, w3=None)
+               for name in ("layers.0.mixer.qkv", "layers.0.attn_hc.down", "layers.0.attn_hc.up")}
+    model = SimpleNamespace(precision="fp8", linears=lambda: linears.items())
+    calibrated = SimpleNamespace(weights=dict.fromkeys(linears), directory="w3", identity="id",
+                                 load_many=lambda loads: ["w3"] * len(loads))
+    assert FlashNext.attach_calibrated(model, calibrated, log=None) == "id"
+    assert sum(lin.w3 is None for lin in linears.values()) == kept_fp8
