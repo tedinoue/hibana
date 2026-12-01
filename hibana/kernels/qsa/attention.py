@@ -267,7 +267,10 @@ def _sparse_gqa_merge_kernel(
     for sp in tl.static_range(NUM_SPLITS):
         lse = tl.load(part_lse + sp * spl_s + m * spl_m + h * spl_h)
         w = tl.where(lse > -1e30, tl.math.exp2(lse - max_lse), 0.0)
-        po = tl.load(part_o + sp * spo_s + m * spo_m + h * spo_h + offs_d * spo_d)
+        # A split with no tiles stores only its -inf lse: its part_o slot holds whatever the cached workspace held, and
+        # 0 * NaN (or 0 * Inf) is NaN. Such a slot is never read: the load is masked by the weight.
+        po = tl.load(part_o + sp * spo_s + m * spo_m + h * spo_h + offs_d * spo_d,
+                     mask=(tl.zeros([HEAD_DIM], tl.float32) + w) > 0.0, other=0.0)
         acc += w * po
         denom += w
     tl.store(out + m * so_m + h * so_h + offs_d * so_d, (acc / tl.maximum(denom, 1e-30)).to(out.dtype.element_ty))
@@ -282,8 +285,8 @@ def _splitk_ws(device: torch.device, heads: int, dim: int, splits: int = 8, max_
     ws = _SPLITK_WS.get(key)
     if ws is None:
         ws = (
-            torch.empty((splits, max_rows, heads, dim), device=device, dtype=torch.float32),
-            torch.empty((splits, max_rows, heads), device=device, dtype=torch.float32),
+            torch.zeros((splits, max_rows, heads, dim), device=device, dtype=torch.float32),  # once per key: cached
+            torch.zeros((splits, max_rows, heads), device=device, dtype=torch.float32),
         )
         _SPLITK_WS[key] = ws
     return ws

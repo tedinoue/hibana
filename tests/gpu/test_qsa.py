@@ -31,6 +31,40 @@ def test_sparse_attention_matches_torch():
         torch.testing.assert_close(out[r].float(), want, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("rows", [3, 24])  # 8 splits up to 16 rows, 2 splits up to _SPLITK_ROWS
+def test_split_k_ignores_the_workspace_slots_of_its_empty_splits(rows, monkeypatch):
+    """The fork's split-K path (FP8 pool, few rows, a wide selection): a split with no tiles for a row stores only a -inf
+    lse and leaves its partial output unwritten, and the merge used to multiply that slot by its zero weight, so a NaN
+    or Inf left in the cached workspace reached the output. Rows of 1, 300 and 2051 selected pages have 7, 3 and 0
+    empty splits of 8 (1, 0 and 0 of 2). The workspace starts full of NaN; the answer is the unsplit kernel's."""
+    from hibana.kernels.qsa import attention
+    g = torch.Generator(device="cuda").manual_seed(3)
+    pages, heads, kv_heads, dim, width = 3000, 24, 2, 256, 2051
+    k_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
+    v_pool = torch.randn(pages, kv_heads, dim, generator=g, device="cuda").to(torch.float8_e4m3fn)
+    q = torch.randn(rows, heads, dim, generator=g, device="cuda").to(torch.bfloat16)
+    counts = torch.tensor([(1, 300, 2051)[r % 3] for r in range(rows)], dtype=torch.int32, device="cuda")
+    sel = torch.full((rows, width), -1, dtype=torch.int32, device="cuda")
+    for r in range(rows):
+        sel[r, : counts[r]] = torch.randperm(pages, generator=g, device="cuda")[: counts[r]].to(torch.int32)
+    monkeypatch.setattr(attention.fork, "arith", lambda: False)
+    want = attention.sparse_attention(q, k_pool, v_pool, sel, counts, dim ** -0.5)  # upstream: no split-K
+    assert torch.isfinite(want.float()).all()
+    part_o, part_lse = attention._splitk_ws(q.device, heads, dim, 8 if rows <= 16 else 2, attention._SPLITK_ROWS)
+    try:
+        part_o.fill_(float("nan"))
+        part_lse.fill_(float("nan"))
+        monkeypatch.setattr(attention.fork, "arith", lambda: True)
+        out = attention.sparse_attention(q, k_pool, v_pool, sel, counts, dim ** -0.5)
+        assert not part_lse[:, :rows].isnan().any(), "the split-K path did not run"
+        assert part_o[:, :rows].isnan().any(), "no empty split: the test covers nothing"
+        assert torch.isfinite(out.float()).all()
+        torch.testing.assert_close(out.float(), want.float(), atol=2e-2, rtol=2e-2)
+    finally:
+        part_o.zero_()
+        part_lse.zero_()
+
+
 @pytest.mark.parametrize("heads,kv_heads", [(24, 2), (12, 1)])
 @pytest.mark.parametrize("rows", [3, 40, 600])
 def test_sparse_attention_over_nvfp4_matches_torch(heads, kv_heads, rows):
