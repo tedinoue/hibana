@@ -34,6 +34,8 @@ class MtpLayer:
         import os
         kv_dtype = torch.float8_e4m3fn if os.environ.get("HIBANA_MTP_KV_FP8") == "1" else torch.bfloat16
         self.kv = KvPool(num_pages, device, layer_ids=[0], dtype=kv_dtype, target=target, padding_rows=padding_rows)
+        if kv_dtype is torch.float8_e4m3fn:
+            print("mtp draft kv: fp8", flush=True)  # the only trace of the opt-in; a smoke test reads it
         self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
         self._attn = flashinfer.BatchPrefillWithPagedKVCacheWrapper(self._ws, "NHD")
         self.attention = AttentionPlanner(AttentionGeometry.of_target(target, 1, kv_dtype))  # the draft KV's dtype, page 1
