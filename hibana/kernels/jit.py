@@ -11,6 +11,7 @@ import time
 
 
 _BUSY = 75
+_SETTLE = 1.0  # seconds an unheld lock must stay put before it counts as abandoned
 
 
 def _remove_unheld_lock(lock: Path) -> int:
@@ -35,6 +36,10 @@ def _remove_unheld_lock(lock: Path) -> int:
             # FUSE, some overlayfs). Unknown is not abandoned and not a failed load: leave the lock, torch's load waits.
             print(f"torch extension {lock.parent.name}: cannot check the lock ({errno.errorcode.get(exc.errno, exc.errno)}), leaving it in place", flush=True)
             return 0
+        # Unheld is not yet abandoned: torch's FileBaton.release() closes its fd and THEN removes the file, and unlinking
+        # between the two makes that remove raise FileNotFoundError in the owner. An owner mid-release removes the file
+        # within this wait (the check below then finds it gone); the lease stays ours meanwhile, so nobody else opens it.
+        time.sleep(_SETTLE)
         try:
             current = lock.lstat()
         except FileNotFoundError:

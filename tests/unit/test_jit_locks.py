@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -122,3 +123,19 @@ def test_probe_still_reports_a_held_lock_as_busy(tmp_path, monkeypatch):
         raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
     monkeypatch.setattr(jit.fcntl, "fcntl", held)
     assert jit._remove_unheld_lock(baton) == jit._BUSY and baton.exists()
+
+
+def test_probe_does_not_take_a_lock_out_from_under_its_owners_release(tmp_path):
+    # torch's FileBaton.release() closes its fd and THEN removes the file. A probe that lands between the two sees a
+    # lock nobody holds; if it unlinks at once, the owner's os.remove raises FileNotFoundError (outside review, 2026-12-01).
+    from torch.utils.file_baton import FileBaton
+    extension = tmp_path / "hibana_fixture_ext"
+    extension.mkdir()
+    owner = FileBaton(str(extension / "lock"))
+    assert owner.try_acquire()
+    os.close(owner.fd)  # release(), first half
+    probe = subprocess.Popen([sys.executable, "-B", "-m", "hibana.kernels.jit", owner.lock_file_path], stdout=subprocess.PIPE, text=True)
+    time.sleep(jit._SETTLE / 2)  # the probe has the lease by now and is still inside its settle wait
+    os.remove(owner.lock_file_path)  # release(), second half: FileNotFoundError if the probe took the file
+    out, _ = probe.communicate(timeout=30)
+    assert (probe.returncode, out.strip()) == (0, "")  # gone by its owner's hand: nothing removed, nothing to wait for
