@@ -7,6 +7,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from hibana import fork
+from hibana.model.flashnext import mtp
 from hibana.model.flashnext.mtp import FlashNextMtpHead
 
 E, I, H = 2, 128, 128
@@ -23,6 +25,7 @@ def pack(tmp_path, monkeypatch):
     t = SimpleNamespace(num_experts=E, moe_intermediate_size=I, hidden_size=H, model_revision="abcdef0123456789")
     monkeypatch.setenv("HIBANA_RESULTS", str(tmp_path / "results"))
     monkeypatch.delenv("HIBANA_MTP_W3_EXPERTS_PATH", raising=False)
+    monkeypatch.setattr(fork, "draft", lambda: True)
     return lambda: FlashNextMtpHead._load_or_pack_w3_experts(w, P, torch.device("cpu"), t)
 
 
@@ -54,3 +57,22 @@ def test_the_users_file_is_loaded(pack, tmp_path, monkeypatch):
     built = tmp_path / "results" / "w3-checkpoints" / "mtp-experts-w3-abcdef012345-v1.pt"
     monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS_PATH", str(built.rename(tmp_path / "mine.pt")))
     assert torch.equal(pack().planes13, stock.planes13) and not built.exists()
+
+
+def test_fork_off_reads_none_of_the_head_settings_the_fork_added(pack, tmp_path, monkeypatch):
+    """HIBANA_FORK=off serves upstream, which has no distilled head and no 3-bit experts, whatever the environment holds."""
+    monkeypatch.setattr(fork, "draft", lambda: False)
+    monkeypatch.setenv("HIBANA_MTP_WEIGHTS", str(tmp_path / "body.pt"))
+    monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS", "1")
+    monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS_PATH", str(tmp_path / "absent.pt"))
+    assert mtp._draft_env("HIBANA_MTP_WEIGHTS") == "" and mtp._draft_env("HIBANA_MTP_W3_EXPERTS", "0") == "0"
+    pack()  # the default cache, not the path: no FileNotFoundError
+    assert (tmp_path / "results" / "w3-checkpoints" / "mtp-experts-w3-abcdef012345-v1.pt").is_file()
+    monkeypatch.setattr(fork, "draft", lambda: True)
+    assert mtp._draft_env("HIBANA_MTP_WEIGHTS") == str(tmp_path / "body.pt") and mtp._draft_env("HIBANA_MTP_W3_EXPERTS", "0") == "1"
+
+
+def test_the_head_reads_its_fork_settings_through_the_gate():
+    import inspect
+    source = inspect.getsource(mtp.FlashNextMtpHead)
+    assert "os.environ.get(\"HIBANA_MTP_" not in source
