@@ -89,3 +89,18 @@ def test_tables_cover_the_models_vocabulary():
     z = _logits(2)
     assert tc.verify(z, [r], torch.tensor([[V - 1]]), torch.tensor([V - 1, V - 1]), ex._think_nl,
                      fence=ex._think_fence, bt=ex._think_bt, dq=ex._think_dq)
+
+
+def test_uninstall_clears_what_install_left_for_the_next_engine():
+    # A second engine in the same process for which install() does not run (fork off, or a non-Qwen tokenizer) must not
+    # inherit the first one's parser switch and tables (outside review, 2026-12-01).
+    _ex()
+    assert tc.ACTIVE and tc._FENCE_HOST and tc._BT_HOST and tc._DQ_HOST
+    tc.uninstall()
+    assert tc.ACTIVE is False
+    assert (tc._FENCE_HOST, tc._BT_HOST, tc._DQ_HOST) == ([], [], [])
+    r = _req([VOCAB["```"], QUOTE, TICK, 250])                          # note() with no tables: no state, no error
+    assert tc.fence_par(r) == 0 and tc.line_state(r) == (0, 0)
+    tc.uninstall()                                                      # safe when nothing is installed
+    from hibana.api import server
+    assert server._think_marks(None, [tc.CLOSE_ID]) is None             # the text parser is back in charge

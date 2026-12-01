@@ -77,6 +77,14 @@ _BT_HOST: list[tuple[int, int, int]] = []  # (has newline, ` count, ` count afte
 _DQ_HOST: list[tuple[int, int, int]] = []  # same for double quotes
 
 
+def uninstall() -> None:
+    """Undo install()'s module state. An engine built without the mask calls this, so that an earlier engine in the same
+    process (Qwen, fork on) does not leave the id parser and its tables switched on for it."""
+    global ACTIVE, _FENCE_HOST, _BT_HOST, _DQ_HOST
+    ACTIVE = False
+    _FENCE_HOST, _BT_HOST, _DQ_HOST = [], [], []
+
+
 def think_open(r, decode=None) -> bool:
     """Whether request r is still inside its thinking block (cached on r)."""
     st = getattr(r, "_think_open", None)

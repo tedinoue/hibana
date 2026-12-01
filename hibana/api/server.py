@@ -980,11 +980,13 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
     ex = Executor(model, log=log, spec_config=spec_config, max_context=max_context, max_batch=max_batch, num_pages=pool_tokens)
     from hibana import fork
     if not fork.draft():  # HIBANA_FORK=off: upstream's reasoning parser (the </think> text), no mask
+        think_close.uninstall()  # an earlier engine in this process may have installed it
         log("  think_close: off (HIBANA_FORK=off)")
     elif think_close.applies(tok):  # Qwen tokenizers only: id 248069 must be </think> (recipe 0006 port)
         think_close.install(ex, tok)
         log(f"  think_close: installed (</think> = id {think_close.CLOSE_ID})")
     else:
+        think_close.uninstall()
         log(f"  think_close: off (id {think_close.CLOSE_ID} is not </think> in this tokenizer)")
     ex.capture_graphs(log=log)
     ex.warmup(log=log)
