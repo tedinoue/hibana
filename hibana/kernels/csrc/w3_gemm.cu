@@ -671,9 +671,11 @@ constexpr int kGridY = 64;  // gemm_kernel grid rows for calls of more than 16 r
 
 // the fork's arithmetic group (hibana/fork.py writes HIBANA_FORK_ARITH before any extension loads): the recipe's decode
 // kernel and PDL for gated shapes, and the strided expert grid; standard launches what upstream launches.
+// Read at every call, not latched: a call made before fork.py published the value, or a second engine of the other
+// mode in this process, would otherwise fix it for the process's life (2026-12-01 review). One getenv per w3_moe call.
 static bool fork_fast() {
-  static const bool fast = [] { const char* m = std::getenv("HIBANA_FORK_ARITH"); return m != nullptr && std::strcmp(m, "1") == 0; }();
-  return fast;
+  const char* m = std::getenv("HIBANA_FORK_ARITH");
+  return m != nullptr && std::strcmp(m, "1") == 0;
 }
 // Wide calls (`Params::work`): plan word kPlanWords holds W, and work[2 w], work[2 w + 1] the distinct slot and the
 // first pair of the w-th pass (kWide pairs at most), the passes of a slot adjacent and the slots in ascending order.
