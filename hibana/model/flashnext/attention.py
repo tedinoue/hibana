@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 
+from hibana import fork
 from hibana.engine.config import current
 from hibana.kernels import ops
 from hibana.model.attention import Attention
@@ -65,14 +66,19 @@ class FlashNextAttention(Attention):
         if side is None or side.qsa_seqs is None:  # graph replay (or no indexer bookkeeping)
             if side is None or side.qsa_members is None:
                 return super().forward(x, ctx, x_q)
-            selected = self.indexer.replay(x, ctx, token_pages)
-            stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
-            if selected is None:  # every row inside the budget: dense attention
-                return super().forward(x, ctx, x_q)
+            if not (fork.arith() and x.is_cuda and current().qsa_qkv_overlap):  # upstream's order: replay, then the projection
+                selected = self.indexer.replay(x, ctx, token_pages)
+                stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
+                if selected is None:  # every row inside the budget: dense attention
+                    return super().forward(x, ctx, x_q)
+                q, k, v, gate = self._qkv(x, ctx.rope)
+                return self._sparse(q, k, v, gate, selected, ctx, token_pages)
+            # the arithmetic group: both at once, then the eager path's tail below (dense there is what `super().forward`
+            # runs after its own projection: the same writes and kernels on the same q, k, v)
+            q, k, v, gate, selected = self._qkv_beside_replay(x, ctx, token_pages)
+        else:
             q, k, v, gate = self._qkv(x, ctx.rope)
-            return self._sparse(q, k, v, gate, selected, ctx, token_pages)
-        q, k, v, gate = self._qkv(x, ctx.rope)
-        selected = self.indexer.run(x, ctx, token_pages)
+            selected = self.indexer.run(x, ctx, token_pages)
         stash_qsa_guide(self.layer_id, selected, getattr(ctx, "verify_steps", 0))
         if selected is None:  # every row sees at most the budget: the dense path is exact
             if ctx.mode == "decode":
@@ -83,6 +89,27 @@ class FlashNextAttention(Attention):
                 attn = self._prefill_attention(q, k, v, ctx)
             return self._finish(attn, gate)
         return self._sparse(q, k, v, gate, selected, ctx, token_pages)
+
+    _qkv_stream: dict = {}  # arithmetic group (HIBANA_FORK=on, fast/throughput): one side stream per device for the QKV projection
+
+    def _qkv_beside_replay(self, x: torch.Tensor, ctx, token_pages: torch.Tensor):
+        """Recipe patch 0014 (prestonlogan's Flash-Next v1.4.0): in a graph, the QKV projection (with its norm and rotation)
+        on a side stream while the indexer's replay runs on the current one. The two read x and share no output or scratch
+        (the replay writes its own key pages and never runs the 3-bit GEMM), so the bits are those of running one after
+        the other. The side stream forks from and joins the current one, also when either raises, and is captured into
+        the same graph. Returns q, k, v, gate, selected."""
+        cur = torch.cuda.current_stream(x.device)
+        stream = self._qkv_stream.get(x.device)
+        if stream is None:
+            stream = self._qkv_stream[x.device] = torch.cuda.Stream(x.device)
+        stream.wait_stream(cur)
+        try:
+            with torch.cuda.stream(stream):
+                q, k, v, gate = self._qkv(x, ctx.rope)
+            selected = self.indexer.replay(x, ctx, token_pages)
+        finally:
+            cur.wait_stream(stream)
+        return q, k, v, gate, selected
 
     def _sparse(self, q, k, v, gate, selected, ctx, token_pages) -> torch.Tensor:
         from hibana.kernels.qsa import sparse_attention

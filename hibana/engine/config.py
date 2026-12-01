@@ -151,6 +151,7 @@ class EngineConfig:
     accept_soft: float = 0.0                  # HIBANA_ACCEPT_SOFT: accept_soft s for sampled requests that do not set it (0: exact)
     accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on sampled accept_soft
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
+    qsa_qkv_overlap: bool = True              # HIBANA_QSA_QKV_OVERLAP=0: a graph's attention QKV projection after the indexer's replay, as upstream (the fork's arithmetic group runs it beside the replay on a side stream; an A/B switch for bit-identity)
     moe_overlap: bool = True                  # HIBANA_MOE_OVERLAP=0: the shared expert after the routed experts, as upstream (the fork's arithmetic group runs it on a side stream; an A/B switch for bit-identity)
     mtp_qsa_guide: bool = False               # HIBANA_MTP_QSA_GUIDE: guide long-context MTP draft attention with verify-time QSA page selection
     qsa_guide_layer: int = 43                 # HIBANA_QSA_GUIDE_LAYER: the full-attention layer whose verify selection guides the draft
@@ -252,6 +253,7 @@ class EngineConfig:
             accept_soft=_accept_soft(e),
             accept_soft_gate=e.get("HIBANA_ACCEPT_SOFT_GATE", "off"),
             qsa_sparse_graphs=e.get("HIBANA_QSA_SPARSE_GRAPHS", "1") != "0",
+            qsa_qkv_overlap=e.get("HIBANA_QSA_QKV_OVERLAP", "1") != "0",
             moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",
             mtp_qsa_guide=_flag(e, "HIBANA_MTP_QSA_GUIDE") and fork_groups(e)[0],  # the fork's draft-side group: inert with HIBANA_FORK=off
             qsa_guide_layer=_int(e, "HIBANA_QSA_GUIDE_LAYER", 43),
