@@ -251,7 +251,7 @@ class EngineConfig:
             accept_soft=_accept_soft(e),
             accept_soft_gate=e.get("HIBANA_ACCEPT_SOFT_GATE", "off"),
             qsa_sparse_graphs=e.get("HIBANA_QSA_SPARSE_GRAPHS", "1") != "0",
-            mtp_qsa_guide=_flag(e, "HIBANA_MTP_QSA_GUIDE"),
+            mtp_qsa_guide=_flag(e, "HIBANA_MTP_QSA_GUIDE") and fork_groups(e)[0],  # the fork's draft-side group: inert with HIBANA_FORK=off
             qsa_guide_layer=_int(e, "HIBANA_QSA_GUIDE_LAYER", 43),
             mtp_qsa_guide_local=_positive(e, "HIBANA_MTP_QSA_GUIDE_LOCAL", 14336),
             mtp_qsa_guide_width=_positive(e, "HIBANA_MTP_QSA_GUIDE_WIDTH", 2048),

@@ -144,3 +144,10 @@ def test_max_queued_reads_the_environment():
     assert EngineConfig.from_env({"HIBANA_MAX_QUEUED": "4096"}).max_queued == 4096
     with pytest.raises(ValueError, match="HIBANA_MAX_QUEUED"):
         EngineConfig(max_queued=-1)
+
+
+def test_guided_drafting_needs_the_fork():
+    assert EngineConfig.from_env({"HIBANA_MTP_QSA_GUIDE": "1"}).mtp_qsa_guide  # HIBANA_FORK defaults to on
+    assert EngineConfig.from_env({"HIBANA_MTP_QSA_GUIDE": "1", "HIBANA_FORK": "on", "HIBANA_PROFILE": "exact"}).mtp_qsa_guide
+    assert not EngineConfig.from_env({"HIBANA_MTP_QSA_GUIDE": "1", "HIBANA_FORK": "off"}).mtp_qsa_guide
+    assert not EngineConfig.from_env({"HIBANA_FORK": "on"}).mtp_qsa_guide
