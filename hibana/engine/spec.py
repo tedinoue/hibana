@@ -36,7 +36,7 @@ _PINNED_DTOH_CACHE: dict = {}
 
 def _tolist(t: torch.Tensor) -> list:
     """Recipe 0004's pinned download in the fork's arithmetic group; upstream's .tolist() otherwise."""
-    return _pinned_tolist(t) if fork.arith() else t.tolist()
+    return _pinned_tolist(t) if fork.arith() and t.is_cuda else t.tolist()
 
 from hibana.engine.context import ForwardContext
 from hibana.engine.request import Request
