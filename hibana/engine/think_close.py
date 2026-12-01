@@ -35,7 +35,9 @@ def install(ex, tok) -> None:
     executor (`ex`). `tok` is the api SnapshotTokenizer."""
     global ACTIVE
     vocab = tok._tok.get_vocab(with_added_tokens=True)
-    size = max(vocab.values()) + 1
+    # The model's vocabulary is wider than the tokenizer's (Flash-Next: 248,320 logits, 248,077 entries): an id in the gap
+    # is a legal prompt id and a possible sample, and it indexes these tables (2026-12-01).
+    size = max(max(vocab.values()) + 1, int(getattr(getattr(ex, "target", None), "vocab_size", 0) or 0))
     table = torch.zeros(size, dtype=torch.bool)
     global _FENCE_HOST, _BT_HOST, _DQ_HOST
     _FENCE_HOST = [0] * size
@@ -53,12 +55,15 @@ def install(ex, tok) -> None:
             fence[i] = n
         nl_at = max(surface.rfind("Ċ"), surface.rfind("\n"))
         tail = surface[nl_at + 1:] if nl_at >= 0 else surface
-        if "`" in surface:
-            _BT_HOST[i] = (1 if nl_at >= 0 else 0, surface.count("`"), tail.count("`"))
-            bt[i] = surface.count("`")
-        if '"' in surface:
-            _DQ_HOST[i] = (1 if nl_at >= 0 else 0, surface.count('"'), tail.count('"'))
-            dq[i] = surface.count('"')
+        # Every token with a newline starts a new line, whether or not it also holds a quote. As carried from recipe 0006
+        # only a token holding BOTH got the newline flag (none of the 200 newline tokens does), so the line never reset
+        # and one odd quote in thinking masked </think> on every later line (2026-12-01).
+        has_nl = 1 if nl_at >= 0 else 0
+        for host, dev, mark in ((_BT_HOST, bt, "`"), (_DQ_HOST, dq, '"')):
+            full, after = min(surface.count(mark), 255), min(tail.count(mark), 255)
+            if has_nl or full:
+                host[i] = (has_nl, full, after)
+                dev[i] = full
     ex._think_nl = table.to(ex.device)
     ex._think_fence = fence.to(ex.device)
     ex._think_bt = bt.to(ex.device)
@@ -157,17 +162,11 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
         fc = torch.nn.functional.pad(fc, (1, 0))  # [b, k + 1]: count in drafts[:, :j]
         inside = ((parity.unsqueeze(1) + fc) % 2).reshape(-1).bool()  # [b * s]
         legal = legal & ~inside
-    if bt is not None and dq is not None:
-        # Backtick and double-quote parity on the current line: committed state
-        # plus a cumulative count over the drafts (newline resets inside the
-        # block are not re-tracked; the abuse line has none).
-        line_host = [[*line_state(r)] for r in requests]
-        lp = torch.tensor(line_host, dtype=torch.int32, pin_memory=device.type == "cuda").to(device, non_blocking=True)
-        for bit, tab in ((0, bt), (1, dq)):
-            cc = tab[drafts].to(torch.int32).cumsum(1)
-            cc = torch.nn.functional.pad(cc, (1, 0))
-            odd = ((lp[:, bit].unsqueeze(1) + cc) % 2).reshape(-1).bool()
-            legal = legal & ~odd
+    # Backtick and double-quote parity on the current line needs no work here. A close is legal only on a row whose
+    # previous token ENDS in a newline, and a line that has just begun holds no quote, so that parity is always even
+    # where `legal` is still set. (As carried from recipe 0006 this block summed the counts over the drafts with no reset
+    # at a newline, which masked a legal close after any line with an odd quote; 2026-12-01.) `bt` and `dq` stay in the
+    # signature for the callers; note() keeps the per-line state for line_state().
     cond = open_rows.reshape(-1) & ~legal
     logits[:, CLOSE_ID].masked_fill_(cond, float("-inf"))
     open_flat = open_rows.reshape(-1)
