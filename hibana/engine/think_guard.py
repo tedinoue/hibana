@@ -491,10 +491,15 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
                 return out
         return emitted
 
+    # A token written into grammar-constrained output fails the grammar and ends the request as "grammar" (Request.push):
+    # the visible-phase rewrites below skip such a request. (Thinking is free, the grammar starts after </think>.)
+    constrained = getattr(r, "grammar", None) is not None
+
     # Visible phase: rescue immediate empty EOS right after a forced budget close
     if not ignore_eos and emitted[-1] in stops:
         if (
             st.forced_close
+            and not constrained
             and not st.rescued_post_close
             and st.vis_tokens + len(emitted) <= 8
             and (max_tok == 0 or (max_tok - out_len) >= 64)
@@ -511,7 +516,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     st.vis_tokens += len(emitted)
     rep_reason, ctx = _push_visible_tokens(st, emitted)
     if rep_reason is not None:
-        if not ignore_eos:
+        if not ignore_eos and not constrained:
             eos_id = int(stops[0]) if stops else _EOS_ID
             out = list(emitted)
             out[-1] = eos_id

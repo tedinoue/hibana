@@ -6,6 +6,7 @@ deployed tokenizer and stay in that fixture.
 from types import SimpleNamespace
 
 from hibana.engine import think_guard as tg
+from hibana.engine.request import Request
 from hibana.engine.sampler import SamplingParams
 
 
@@ -79,3 +80,40 @@ def test_think_close_reaches_the_visible_phase_after_a_quoted_tool_call():
         req, change = _stream(ids, prompt=[tg._OPEN_ID])
         assert req._tg_v2.phase == "visible", visible
         assert change is None and req.output_ids == ids, (visible, change)  # the turn's EOS is not rewritten to </think>
+
+
+class _JsonGrammar:
+    """GrammarState's contract: free until </think> when unarmed; then no stop token mid-object, only it after."""
+
+    def __init__(self, armed):
+        self.armed, self.done = armed, False
+
+    def accept(self, token):
+        if not self.armed:
+            self.armed = token == tg._CLOSE_ID
+            return True
+        if self.done or token == tg._EOS_ID:
+            return self.done and token == tg._EOS_ID
+        self.done = token == 9001  # "}"
+        return True
+
+
+def _serve(req, ids, chunk=8):
+    for start in range(0, len(ids), chunk):
+        for tok in tg.apply_think_guard(req, ids[start:start + chunk], enabled_override=True):
+            req.push(tok)
+        if req.finished:
+            break
+    return req
+
+
+def test_visible_rewrites_leave_a_grammar_constrained_request_alone():
+    # a token the guard writes into constrained output fails the grammar, and push() ends the request as "grammar"
+    params = SamplingParams(max_new_tokens=200, stop_token_ids=(tg._EOS_ID,))
+    loop = list(range(1000, 1003)) * 80  # unconstrained, the guard stops this at 72 tokens with an EOS
+    req = _serve(Request([1], params, grammar=_JsonGrammar(armed=True)), loop)
+    assert (req.finish_reason, req.output_ids) == ("length", loop[:200])
+    # EOS right after a forced </think>: the unconstrained rescue writes "\n\n" over it, here after a complete object
+    params = SamplingParams(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,))
+    req = _serve(Request([1, tg._OPEN_ID], params, grammar=_JsonGrammar(armed=False)), [*range(1000, 1071), tg._EOS_ID, 9000, 9001, tg._EOS_ID])
+    assert (req.finish_reason, req.output_ids[71:]) == ("stop", [tg._CLOSE_ID, 9000, 9001, tg._EOS_ID])
