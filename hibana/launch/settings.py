@@ -384,6 +384,7 @@ class Settings:
     draft_dir: Path | None          # a DFlash2 checkpoint to serve; None: the pinned publisher draft
     ssd: Path | None                # the SSD tier's directory when HIBANA_SSD=1
     warnings: list[str] = field(default_factory=list)
+    tp: int = 1                     # the Spark count this was resolved for
 
     def get(self, key: str, default: str = "") -> str:
         return self.values.get(key) or default
@@ -439,7 +440,8 @@ class Settings:
                     env.setdefault("HIBANA_MTP_WEIGHTS", str(body))
                     env.setdefault("HIBANA_MTP_W3_EXPERTS", "1")
                     env.setdefault("HIBANA_MTP_W3_EXPERTS_PATH", str(experts))
-                    env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
+                    if self.tp == 1:  # resolve() and the engine refuse a reduced draft vocabulary tensor-parallel
+                        env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
                     # adaptive depth only where the profile already uses it (fast's 0.14 is for the stock head);
                     # a profile with fixed depth (exact) keeps it
                     if env.get("HIBANA_SPEC_STEP_COST") and "HIBANA_SPEC_STEP_COST" not in os.environ:
@@ -647,4 +649,4 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     return Settings(target=name, profile=profile, values=values, port=int(values["HIBANA_PORT"]),
                     host=values.get("HIBANA_HOST", "127.0.0.1"), service=values["HIBANA_SERVICE"], results=results,
                     hf_cache=hf_cache, model_cache=model_cache, max_context=max_context, traces=trace_dir,
-                    draft_dir=draft_dir, ssd=ssd)
+                    draft_dir=draft_dir, ssd=ssd, tp=tp)

@@ -448,3 +448,19 @@ def test_the_fork_off_arm_does_not_inherit_the_arithmetic_switch(env, tmp_path, 
     (tmp_path / "file.env").write_text("HIBANA_FORK=off\nHIBANA_FORK_ARITH=1\n")
     e = resolve({**env, "HIBANA_CONFIG_FILE": str(tmp_path / "file.env")}, target, "fast").engine_env(tmp_path / "w3")
     assert e.get("HIBANA_FORK_ARITH", "0") == "0"
+
+
+@pytest.fixture
+def distilled(env, tmp_path):
+    """An environment whose results hold the fork's distilled MTP head, so the draft-side defaults apply."""
+    w3 = tmp_path / "results" / "w3-checkpoints"
+    w3.mkdir(parents=True)
+    (w3 / "mtp-t35-overlap-body.pt").touch(), (w3 / "mtp-t35-overlap-w3exp.pt").touch()
+    return {**env, "HIBANA_RESULTS": str(tmp_path / "results"), "HIBANA_FORK": "on"}
+
+
+def test_the_fork_defaults_no_draft_shortlist_tensor_parallel(distilled):
+    assert resolve(distilled, "flashnext", "fast").engine_env(None)["HIBANA_DRAFT_VOCAB"] == "98304"
+    e = resolve(distilled, "flashnext", "fast", tp=2).engine_env(None)
+    assert e.get("HIBANA_DRAFT_VOCAB", "0") == "0"  # the engine refuses a reduced draft vocabulary on two Sparks
+    assert e["HIBANA_MTP_W3_EXPERTS"] == "1"
