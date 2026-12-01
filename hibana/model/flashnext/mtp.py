@@ -196,7 +196,9 @@ class FlashNextMtpHead(MtpLayer):
         exps = w3_moe.W3Experts.from_stacked(w13_s, w2_s, E)
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_suffix(".pt.tmp")
+            from hibana.distributed import get_tp_info
+            # its own name per process: tensor-parallel ranks pack at once and would write one file between them
+            tmp = cache_path.with_suffix(f".pt.{get_tp_info().rank}.{os.getpid()}.tmp")
             torch.save({
                 "planes13": exps.planes13.cpu(), "scales13": exps.scales13.cpu(), "row13": exps.row13.cpu(),
                 "planes2": exps.planes2.cpu(), "scales2": exps.scales2.cpu(), "row2": exps.row2.cpu(),
