@@ -124,6 +124,7 @@ class EngineConfig:
     model_alias: str = ""                     # HIBANA_MODEL_ALIAS: the served model name (the id in /v1/models and in responses); root stays the checkpoint id
     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
+    results_dir: str = "/data"                # HIBANA_RESULTS: the launcher's results directory (the engine keeps the MTP head's packed 3-bit experts under it)
     max_context: int | None = None            # HIBANA_MAX_CONTEXT (0/unset: the target's)
     max_batch: int = 4                        # HIBANA_MAX_BATCH: most requests decoded together, 1-128 (the throughput profile: 16)
     max_queued: int = 0                       # HIBANA_MAX_QUEUED: requests queued before HTTP 429, at least the profile's (0: the profile's)
@@ -190,6 +191,13 @@ class EngineConfig:
     route_candidates: int | None = None       # HIBANA_ROUTE_CANDIDATES: router ranks a row's experts come from (unset: kernels/flashnext_fused.ROUTE_CANDIDATES)
     route_parseval: bool = False              # HIBANA_ROUTE_PARSEVAL: recipe 0004's Parseval route selection
     route_beta: float = 0.0                   # HIBANA_ROUTE_BETA: its beta (0: off)
+    w3_skip_regex: str = ""                   # HIBANA_W3_SKIP_REGEX: main-model matrices that stay FP8 when the calibrated 3-bit copies attach (recipe 0004)
+    warmup_prefill_tokens: int = 4096         # HIBANA_WARMUP_PREFILL_TOKENS: the long prefill the warmup runs, when the context holds it (under 2048, or empty: none)
+    # --- the fork's draft-side group (read where the head is built, behind fork.draft())
+    mtp_weights: str = ""                     # HIBANA_MTP_WEIGHTS: a file of distilled body tensors laid over the checkpoint's MTP head
+    mtp_w3_experts: bool = False              # HIBANA_MTP_W3_EXPERTS: the head's routed experts at 3 bits
+    mtp_w3_experts_path: str = ""             # HIBANA_MTP_W3_EXPERTS_PATH: their file (unset: packed from the checkpoint, cached under <results>/w3-checkpoints)
+    mtp_kv_fp8: bool = False                  # HIBANA_MTP_KV_FP8: the draft KV in FP8
     # --- the think guard (engine/think_guard.py: the fork's; read through think_guard's constants, resolved at first use)
     think_guard: bool = False                 # HIBANA_THINK_GUARD: the thinking budget and the repetition guard (the fork's arithmetic group only)
     think_open_id: int = 248068               # HIBANA_THINK_OPEN_ID: the <think> token
@@ -240,6 +248,8 @@ class EngineConfig:
     # --- diagnostics and benchmark loader
     debug_sync: bool = False                  # HIBANA_DEBUG_SYNC
     exit_on_failure: bool = False             # HIBANA_EXIT_ON_FAILURE: end the process when the engine fails, so a supervisor can restart it
+    log_requests: bool = True                 # HIBANA_LOG_REQUESTS=0 (or false, no, off, empty): no JSON line per HTTP request on stdout
+    log_ignore: str = ""                      # HIBANA_LOG_IGNORE: more paths the request log skips, comma-separated
     bench_verify_state: str = "snapshots"     # HIBANA_BENCH_VERIFY_STATE
     moe_keep: int = 0                         # HIBANA_MOE_KEEP=k: top experts a token is guaranteed in decode and verify (0, or k >= the top-k: all)
     moe_budget: int = 0                       # HIBANA_MOE_BUDGET=[P:]B: distinct experts a decode or verify forward reads, min(B, P x requests); 0: off (moe.py route_budget)
@@ -277,6 +287,7 @@ class EngineConfig:
             model_alias=_str(e, "HIBANA_MODEL_ALIAS", ""),
             hf_cache=_str(e, "HIBANA_HF_CACHE") or _str(e, "HF_HOME"),
             flashnext_cache=_str(e, "HIBANA_FLASHNEXT_CACHE"),
+            results_dir=e.get("HIBANA_RESULTS", "/data"),
             max_context=_int(e, "HIBANA_MAX_CONTEXT", 0) or None,
             max_batch=_int(e, "HIBANA_MAX_BATCH", 4),
             max_queued=_int(e, "HIBANA_MAX_QUEUED", 0),
@@ -338,6 +349,12 @@ class EngineConfig:
             route_candidates=_int(e, "HIBANA_ROUTE_CANDIDATES", None),
             route_parseval=_flag(e, "HIBANA_ROUTE_PARSEVAL"),
             route_beta=_float(e, "HIBANA_ROUTE_BETA", 0.0),
+            w3_skip_regex=e.get("HIBANA_W3_SKIP_REGEX", "").strip(),
+            warmup_prefill_tokens=int(e.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0"),
+            mtp_weights=e.get("HIBANA_MTP_WEIGHTS", "").strip(),
+            mtp_w3_experts=e.get("HIBANA_MTP_W3_EXPERTS", "0").strip() == "1",
+            mtp_w3_experts_path=e.get("HIBANA_MTP_W3_EXPERTS_PATH", "").strip(),
+            mtp_kv_fp8=_flag(e, "HIBANA_MTP_KV_FP8"),
             think_guard=_flag(e, "HIBANA_THINK_GUARD"),
             think_open_id=_int(e, "HIBANA_THINK_OPEN_ID", 248068),
             think_close_id=_int(e, "HIBANA_THINK_CLOSE_ID", 248069),
@@ -385,6 +402,8 @@ class EngineConfig:
             trace_confidence=_flag(e, "HIBANA_TRACE_CONFIDENCE"),
             debug_sync=_flag(e, "HIBANA_DEBUG_SYNC"),
             exit_on_failure=_flag(e, "HIBANA_EXIT_ON_FAILURE"),
+            log_requests=e.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in ("0", "false", "no", "off", ""),
+            log_ignore=e.get("HIBANA_LOG_IGNORE", ""),
             bench_verify_state=e.get("HIBANA_BENCH_VERIFY_STATE", "snapshots"),
             moe_keep=_int(e, "HIBANA_MOE_KEEP", 0),
             moe_budget=budget[1],

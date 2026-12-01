@@ -211,11 +211,11 @@ class FlashNext:
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")
         # a part the 3-bit format cannot hold (the shared down's 320 columns)
-        import os, re
+        import re
         from hibana import fork
         # HIBANA_W3_SKIP_REGEX (recipe 0004: main-model matrices that stay FP8) is the fork's arithmetic group's:
         # inert with HIBANA_FORK=off or under a profile without that group
-        skip_re = os.environ.get("HIBANA_W3_SKIP_REGEX", "").strip() if fork.arith() else ""
+        skip_re = current().w3_skip_regex if fork.arith() else ""
         skip_pat = re.compile(skip_re) if skip_re else None
         skipped = [name for name in names if (linears[name].shard is ROW_PARALLEL and linears[name].in_features % 128)
                    or (skip_pat is not None and skip_pat.search(name))]

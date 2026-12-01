@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from hibana import fork
+from hibana.engine import config
 from hibana.kernels import attention_plan, ops
 from hibana.model import mtp_layer
 from hibana.model.flashnext import attention
@@ -20,6 +21,7 @@ def test_the_fp8_draft_kv_needs_the_fork(monkeypatch, capsys, draft, setting, dt
         monkeypatch.delenv("HIBANA_MTP_KV_FP8", raising=False)
     else:
         monkeypatch.setenv("HIBANA_MTP_KV_FP8", setting)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
     stub = lambda *a, **k: SimpleNamespace(a=a, k=k)  # noqa: E731
     monkeypatch.setattr(ops, "RaggedAttention", stub)
     monkeypatch.setattr(attention, "FlashNextAttention", stub)
@@ -43,6 +45,7 @@ def test_the_3bit_skip_list_needs_the_forks_arithmetic(monkeypatch, arith, setti
         monkeypatch.delenv("HIBANA_W3_SKIP_REGEX", raising=False)
     else:
         monkeypatch.setenv("HIBANA_W3_SKIP_REGEX", setting)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
     linears = {name: SimpleNamespace(shard=None, in_features=128, w3=None)
                for name in ("layers.0.mixer.qkv", "layers.0.attn_hc.down", "layers.0.attn_hc.up")}
     model = SimpleNamespace(precision="fp8", linears=lambda: linears.items())

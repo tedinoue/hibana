@@ -8,6 +8,7 @@ import torch
 from safetensors.torch import save_file
 
 from hibana import fork
+from hibana.engine import config
 from hibana.model.flashnext import mtp
 from hibana.model.flashnext.mtp import FlashNextMtpHead
 
@@ -26,7 +27,11 @@ def pack(tmp_path, monkeypatch):
     monkeypatch.setenv("HIBANA_RESULTS", str(tmp_path / "results"))
     monkeypatch.delenv("HIBANA_MTP_W3_EXPERTS_PATH", raising=False)
     monkeypatch.setattr(fork, "draft", lambda: True)
-    return lambda: FlashNextMtpHead._load_or_pack_w3_experts(w, P, torch.device("cpu"), t)
+
+    def pack():
+        monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, as set by now
+        return FlashNextMtpHead._load_or_pack_w3_experts(w, P, torch.device("cpu"), t)
+    return pack
 
 
 def test_two_processes_packing_at_once_write_their_own_temporary_file(pack, tmp_path, monkeypatch):
@@ -65,14 +70,17 @@ def test_fork_off_reads_none_of_the_head_settings_the_fork_added(pack, tmp_path,
     monkeypatch.setenv("HIBANA_MTP_WEIGHTS", str(tmp_path / "body.pt"))
     monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS", "1")
     monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS_PATH", str(tmp_path / "absent.pt"))
-    assert mtp._draft_env("HIBANA_MTP_WEIGHTS") == "" and mtp._draft_env("HIBANA_MTP_W3_EXPERTS", "0") == "0"
+    monkeypatch.setattr(config, "_installed", None)
+    assert config.current().mtp_weights == str(tmp_path / "body.pt") and config.current().mtp_w3_experts  # set, and not read
+    assert mtp._draft_setting("mtp_weights", "") == "" and mtp._draft_setting("mtp_w3_experts", False) is False
     pack()  # the default cache, not the path: no FileNotFoundError
     assert (tmp_path / "results" / "w3-checkpoints" / "mtp-experts-w3-abcdef012345-v1.pt").is_file()
     monkeypatch.setattr(fork, "draft", lambda: True)
-    assert mtp._draft_env("HIBANA_MTP_WEIGHTS") == str(tmp_path / "body.pt") and mtp._draft_env("HIBANA_MTP_W3_EXPERTS", "0") == "1"
+    assert mtp._draft_setting("mtp_weights", "") == str(tmp_path / "body.pt") and mtp._draft_setting("mtp_w3_experts", False) is True
 
 
 def test_the_head_reads_its_fork_settings_through_the_gate():
     import inspect
     source = inspect.getsource(mtp.FlashNextMtpHead)
-    assert "os.environ.get(\"HIBANA_MTP_" not in source
+    assert "os.environ.get(\"HIBANA_MTP_" not in source and "current().mtp_" not in source
+    assert source.count("_draft_setting(\"mtp_") == 3

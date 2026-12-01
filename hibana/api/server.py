@@ -15,7 +15,6 @@ import contextlib
 import dataclasses
 import datetime
 import json
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -61,24 +60,20 @@ def _memory_gib() -> dict:
             "rss": gib(rss)}
 
 
-_LOG_FALSE = {"0", "false", "no", "off", ""}
 _LOG_QUIET = {"/health", "/ready", "/metrics"}  # the healthcheck and scrapers must not bury real traffic
-
-
-def _log_requests_enabled() -> bool:
-    return os.environ.get("HIBANA_LOG_REQUESTS", "1").strip().lower() not in _LOG_FALSE
 
 
 class RequestLogMiddleware:
     """One JSON line per HTTP request on stdout, emitted after the response (including SSE) has been sent.
 
     The engine handlers add token counters and timings to `scope["state"]["log"]`; this middleware adds the HTTP
-    method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip.
+    method, path, status and wall time. HIBANA_LOG_REQUESTS=0 turns it off, HIBANA_LOG_IGNORE adds paths to skip:
+    `create_app` passes both from the engine's config (`enabled`, `ignore`).
     """
 
-    def __init__(self, app, ignore: str = ""):
+    def __init__(self, app, ignore: str = "", enabled: bool = True):
         self.app = app
-        self.enabled = _log_requests_enabled()
+        self.enabled = enabled
         self.quiet = _LOG_QUIET | {p.strip() for p in ignore.split(",") if p.strip()}
 
     async def __call__(self, scope, receive, send):
@@ -140,7 +135,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         await asyncio.to_thread(engine.thread.join, 6)
 
     app = FastAPI(title="hibana", lifespan=lifespan)
-    app.add_middleware(RequestLogMiddleware, ignore=os.environ.get("HIBANA_LOG_IGNORE", ""))
+    app.add_middleware(RequestLogMiddleware, ignore=current().log_ignore, enabled=current().log_requests)
     started = time.time()
     # Messages API requests this server declines or reduces, to see what harnesses send.
     messages_stats = {"server_tools_ignored": 0}

@@ -151,3 +151,80 @@ def test_guided_drafting_needs_the_fork():
     assert EngineConfig.from_env({"HIBANA_MTP_QSA_GUIDE": "1", "HIBANA_FORK": "on", "HIBANA_PROFILE": "exact"}).mtp_qsa_guide
     assert not EngineConfig.from_env({"HIBANA_MTP_QSA_GUIDE": "1", "HIBANA_FORK": "off"}).mtp_qsa_guide
     assert not EngineConfig.from_env({"HIBANA_FORK": "on"}).mtp_qsa_guide
+
+
+# The settings that modules used to read from the environment themselves (the fork's, and the request log's): each
+# variable, its field, and its default with an empty environment.
+MOVED = [
+    ("HIBANA_RESULTS", "results_dir", "/data"), ("HIBANA_LOG_REQUESTS", "log_requests", True), ("HIBANA_LOG_IGNORE", "log_ignore", ""),
+    ("HIBANA_HYPER_MIX_CUDA", "hyper_mix_cuda", 0), ("HIBANA_ROUTE_CANDIDATES", "route_candidates", None),
+    ("HIBANA_ROUTE_PARSEVAL", "route_parseval", False), ("HIBANA_ROUTE_BETA", "route_beta", 0.0),
+    ("HIBANA_W3_SKIP_REGEX", "w3_skip_regex", ""), ("HIBANA_WARMUP_PREFILL_TOKENS", "warmup_prefill_tokens", 4096),
+    ("HIBANA_MTP_WEIGHTS", "mtp_weights", ""), ("HIBANA_MTP_W3_EXPERTS", "mtp_w3_experts", False),
+    ("HIBANA_MTP_W3_EXPERTS_PATH", "mtp_w3_experts_path", ""), ("HIBANA_MTP_KV_FP8", "mtp_kv_fp8", False),
+    ("HIBANA_THINK_GUARD", "think_guard", False), ("HIBANA_THINK_OPEN_ID", "think_open_id", 248068),
+    ("HIBANA_THINK_CLOSE_ID", "think_close_id", 248069), ("HIBANA_THINK_EOS_ID", "think_eos_id", 248046),
+    ("HIBANA_TOOL_OPEN_ID", "tool_open_id", 248058), ("HIBANA_TOOL_CLOSE_ID", "tool_close_id", 248059),
+    ("HIBANA_CODE_FENCE_IDS", "code_fence_ids", (71093, 52451)), ("HIBANA_THINK_BUDGET_FRAC", "think_budget_frac", 0.75),
+    ("HIBANA_THINK_MAX_TOKENS", "think_max_tokens", 24576), ("HIBANA_THINK_BUDGET_GRACE", "think_budget_grace", 48),
+    ("HIBANA_THINK_GUARD_LOG", "think_guard_log", True), ("HIBANA_THINK_SOFT_BIAS", "think_soft_bias", 0.0),
+    ("HIBANA_THINK_SOFT_FIRM_BIAS", "think_soft_firm_bias", 16.0), ("HIBANA_THINK_SOFT_START", "think_soft_start", 3584),
+    ("HIBANA_THINK_SOFT_END", "think_soft_end", 8192), ("HIBANA_THINK_SOFT_FIRM_END", "think_soft_firm_end", 12288),
+    ("HIBANA_THINK_SOFT_START_FRAC", "think_soft_start_frac", 0.25), ("HIBANA_THINK_SOFT_END_FRAC", "think_soft_end_frac", 0.50),
+    ("HIBANA_THINK_SOFT_FIRM_FRAC", "think_soft_firm_frac", 0.68),
+    ("HIBANA_TG_LONG_N", "tg_long_n", 24), ("HIBANA_TG_LONG_WIN", "tg_long_win", 4096), ("HIBANA_TG_LONG_THINK_K", "tg_long_think_k", 4),
+    ("HIBANA_TG_LONG_THINK_HARD_K", "tg_long_think_hard_k", 6), ("HIBANA_TG_LONG_THINK_NOV_MAX", "tg_long_think_nov_max", 0.58),
+    ("HIBANA_TG_LONG_VIS_N", "tg_long_vis_n", 64), ("HIBANA_TG_LONG_VIS_K", "tg_long_vis_k", 8),
+    ("HIBANA_TG_LONG_VIS_HARD_K", "tg_long_vis_hard_k", 12), ("HIBANA_TG_LONG_VIS_NOV_MAX", "tg_long_vis_nov_max", 0.30),
+    ("HIBANA_TG_SHORT_N", "tg_short_n", 10), ("HIBANA_TG_SHORT_WIN", "tg_short_win", 512), ("HIBANA_TG_SHORT_VIS_WIN", "tg_short_vis_win", 256),
+    ("HIBANA_TG_SHORT_THINK_K", "tg_short_think_k", 8), ("HIBANA_TG_SHORT_VIS_K", "tg_short_vis_k", 7),
+    ("HIBANA_TG_NOVELTY_MAX", "tg_novelty_max", 0.45), ("HIBANA_TG_SHORT_HARD_K", "tg_short_hard_k", 12),
+    ("HIBANA_TG_SHORT_HARD_NOV_MAX", "tg_short_hard_nov_max", 0.65),
+    ("HIBANA_TG_CODE_LONG_N", "tg_code_long_n", 64), ("HIBANA_TG_CODE_LONG_WIN", "tg_code_long_win", 2048),
+    ("HIBANA_TG_CODE_LONG_K", "tg_code_long_k", 6), ("HIBANA_TG_CODE_NOVELTY_MAX", "tg_code_novelty_max", 0.25),
+    ("HIBANA_TG_CODE_PERIODIC_REPS", "tg_code_periodic_reps", 12), ("HIBANA_TG_CODE_PERIODIC_P1_REPS", "tg_code_periodic_p1_reps", 64),
+]
+
+
+@pytest.mark.parametrize("name,field,default", MOVED)
+def test_each_moved_setting_keeps_its_default_and_its_variable(name, field, default):
+    import inspect
+    for c in (EngineConfig.from_env({}), EngineConfig()):
+        assert getattr(c, field) == default and type(getattr(c, field)) is type(default)
+    # the field's line names its variable, and from_env reads that variable for it
+    source = inspect.getsource(config)
+    assert any(line.lstrip().startswith(f"{field}:") and f"# {name}" in line for line in source.splitlines())
+    assert any(line.lstrip().startswith(f"{field}=") and f'"{name}"' in line for line in source.splitlines())
+
+
+def test_the_moved_settings_parse_as_their_modules_parsed_them():
+    assert len(MOVED) == 55 and len({f for _, f, _ in MOVED}) == 55
+    env = lambda **kw: EngineConfig.from_env(kw)  # noqa: E731
+    # numbers written "x or default": an empty value is the default
+    c = env(HIBANA_THINK_SOFT_BIAS="", HIBANA_THINK_SOFT_START="", HIBANA_THINK_SOFT_FIRM_FRAC="", HIBANA_ROUTE_BETA="", HIBANA_ROUTE_CANDIDATES="")
+    assert (c.think_soft_bias, c.think_soft_start, c.think_soft_firm_frac, c.route_beta, c.route_candidates) == (0.0, 3584, 0.68, 0.0, None)
+    c = env(HIBANA_THINK_SOFT_BIAS="2.5", HIBANA_THINK_SOFT_START="100", HIBANA_ROUTE_BETA="0.5", HIBANA_ROUTE_CANDIDATES="24", HIBANA_ROUTE_PARSEVAL="1")
+    assert (c.think_soft_bias, c.think_soft_start, c.route_beta, c.route_candidates, c.route_parseval) == (2.5, 100, 0.5, 24, True)
+    # the warmup's long prefill: unset 4096, empty none
+    assert (env(HIBANA_WARMUP_PREFILL_TOKENS="").warmup_prefill_tokens, env(HIBANA_WARMUP_PREFILL_TOKENS="8192").warmup_prefill_tokens) == (0, 8192)
+    # the visible-text windows fall back to the thinking ones' variables, with their own defaults
+    assert (env(HIBANA_TG_LONG_N="30").tg_long_n, env(HIBANA_TG_LONG_N="30").tg_long_vis_n) == (30, 30)
+    assert env(HIBANA_TG_LONG_N="30", HIBANA_TG_LONG_VIS_N="48").tg_long_vis_n == 48
+    assert (env(HIBANA_TG_SHORT_WIN="300").tg_short_win, env(HIBANA_TG_SHORT_WIN="300").tg_short_vis_win) == (300, 300)
+    assert env(HIBANA_TG_SHORT_WIN="300", HIBANA_TG_SHORT_VIS_WIN="128").tg_short_vis_win == 128
+    # token ids: comma-separated, blanks skipped, an empty value no ids at all
+    assert env(HIBANA_CODE_FENCE_IDS="5, 6,,7").code_fence_ids == (5, 6, 7) and env(HIBANA_CODE_FENCE_IDS="").code_fence_ids == ()
+    assert (env(HIBANA_THINK_CLOSE_ID="7").think_close_id, env(HIBANA_THINK_GUARD="1").think_guard, env(HIBANA_THINK_GUARD="true").think_guard) == (7, True, False)
+    assert not env(HIBANA_THINK_GUARD_LOG="0").think_guard_log and env(HIBANA_THINK_GUARD_LOG="").think_guard_log
+    # the request log: off for 0/false/no/off and for an empty value, any case
+    assert [env(HIBANA_LOG_REQUESTS=v).log_requests for v in ("0", " False ", "NO", "off", "", "1", "yes")] == [False] * 5 + [True] * 2
+    assert env(HIBANA_LOG_IGNORE="/a, /b").log_ignore == "/a, /b"
+    # the head's settings and the skip list are stripped; the experts' switch is exactly "1"
+    c = env(HIBANA_MTP_WEIGHTS=" /w.pt ", HIBANA_MTP_W3_EXPERTS=" 1 ", HIBANA_MTP_W3_EXPERTS_PATH=" /e.pt", HIBANA_W3_SKIP_REGEX=r" _hc\. ")
+    assert (c.mtp_weights, c.mtp_w3_experts, c.mtp_w3_experts_path, c.w3_skip_regex) == ("/w.pt", True, "/e.pt", r"_hc\.")
+    assert not env(HIBANA_MTP_W3_EXPERTS="true").mtp_w3_experts
+    assert env(HIBANA_MTP_KV_FP8="1").mtp_kv_fp8 and not env(HIBANA_MTP_KV_FP8="true").mtp_kv_fp8
+    assert (env(HIBANA_HYPER_MIX_CUDA="64").hyper_mix_cuda, env(HIBANA_RESULTS="/r").results_dir, env(HIBANA_RESULTS="").results_dir) == (64, "/r", "")
+    # the fork's gates are not here: each setting is gated where it is used (fork.arith(), fork.draft())
+    off = env(HIBANA_FORK="off", HIBANA_THINK_GUARD="1", HIBANA_HYPER_MIX_CUDA="16", HIBANA_MTP_KV_FP8="1")
+    assert (off.think_guard, off.hyper_mix_cuda, off.mtp_kv_fp8) == (True, 16, True)

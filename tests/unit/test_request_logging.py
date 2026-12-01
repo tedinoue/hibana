@@ -15,6 +15,8 @@ import httpx
 import pytest
 
 from hibana.api.server import RequestLogMiddleware, create_app
+from hibana.engine import config
+from hibana.engine.config import EngineConfig
 
 
 async def _receive():
@@ -48,7 +50,8 @@ def _run(app, monkeypatch, path="/v1/chat/completions", **env):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         try:
-            asyncio.run(RequestLogMiddleware(app, ignore=env.get("HIBANA_LOG_IGNORE", ""))(scope, _receive, _send))
+            c = EngineConfig.from_env()  # as create_app passes them: the engine's config, read from this environment
+            asyncio.run(RequestLogMiddleware(app, ignore=c.log_ignore, enabled=c.log_requests)(scope, _receive, _send))
         except RuntimeError as exc:
             assert str(exc) == "boom", exc
     return [json.loads(line) for line in out.getvalue().splitlines()]
@@ -100,6 +103,7 @@ def _request(**kw):
 @pytest.mark.parametrize("stream", [False, True])
 def test_completions_log_the_engine_counters(monkeypatch, capsys, stream):
     monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
 
     async def scenario():
         queue = asyncio.Queue()
@@ -131,6 +135,7 @@ def _stream_lines(capsys, monkeypatch, body, updates, disconnect):
     """POST a streamed /v1/completions straight through the ASGI app. With `disconnect` the client goes away once the
     first body chunk is out; the engine request is then still unfinished (finish_reason "")."""
     monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
 
     async def scenario():
         queue = asyncio.Queue()
@@ -198,6 +203,7 @@ def test_n_choices_log_the_whole_request_not_the_last_choice(monkeypatch, capsys
     # every choice, and the one-token primer, wrote the same line: it showed whichever finished last
     from tests.unit.test_messages_api import decode, encode, render
     monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
     outputs = ["x", "one", "two two", "three three three"]
     reasons = ["length", "length", "stop", "stop"]
 
@@ -234,3 +240,17 @@ def test_n_choices_log_the_whole_request_not_the_last_choice(monkeypatch, capsys
     assert line["prompt_tokens"] == usage["prompt_tokens"], line
     assert line["cached_tokens"] == usage["prompt_tokens_details"]["cached_tokens"] == 7, line
     assert line["finish_reason"] == finish[0] == "length" and line["choices"] == 3, line
+
+
+@pytest.mark.parametrize("changes,logged", [({}, 1), ({"log_requests": False}, 0), ({"log_ignore": "/x, /v1/models"}, 0),
+                                            ({"log_ignore": "/x"}, 1)])
+def test_the_app_takes_both_knobs_from_the_engines_config(capsys, changes, logged):
+    async def scenario():
+        engine = SimpleNamespace(submit=AsyncMock(), cancel=Mock(), healthy=True)
+        with config.using(EngineConfig(**changes)):  # read when the app is created
+            app = create_app(engine, SimpleNamespace(), SimpleNamespace(), {})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            assert (await client.get("/v1/models")).status_code == 200
+    asyncio.run(scenario())
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert [line["path"] for line in lines] == ["/v1/models"] * logged

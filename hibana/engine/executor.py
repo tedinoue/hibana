@@ -792,7 +792,8 @@ class Executor:
         for r in (a, b, c):
             self.release(r)
         from hibana import fork
-        _warm_chunk = int(os.environ.get("HIBANA_WARMUP_PREFILL_TOKENS", "4096") or "0") if fork.arith() else 0
+        from hibana.engine.config import current
+        _warm_chunk = current().warmup_prefill_tokens if fork.arith() else 0  # HIBANA_WARMUP_PREFILL_TOKENS
         if _warm_chunk >= 2048 and getattr(self, "max_context", 0) >= _warm_chunk + 64:
             self.flush_cache()
             for _wc in (2048, _warm_chunk) if _warm_chunk > 2048 else (_warm_chunk,):
