@@ -31,8 +31,10 @@ class MtpLayer:
         self.ragged = ops.RaggedAttention(device, target.num_attention_heads, target.num_kv_heads, target.head_dim)
         self.attn = FlashNextAttention(w, prefix, 0, device, rope, self.ragged, target, precision, sharded=False)
         # HIBANA_MTP_KV_FP8=1: the draft KV in FP8 (scale 1.0, as the target's FP8 KV): half the bytes each draft step reads
+        # (the fork's draft-side group: with HIBANA_FORK=off the setting is inert and the draft KV is upstream's BF16)
         import os
-        kv_dtype = torch.float8_e4m3fn if os.environ.get("HIBANA_MTP_KV_FP8") == "1" else torch.bfloat16
+        from hibana import fork
+        kv_dtype = torch.float8_e4m3fn if os.environ.get("HIBANA_MTP_KV_FP8") == "1" and fork.draft() else torch.bfloat16
         self.kv = KvPool(num_pages, device, layer_ids=[0], dtype=kv_dtype, target=target, padding_rows=padding_rows)
         if kv_dtype is torch.float8_e4m3fn:
             print("mtp draft kv: fp8", flush=True)  # the only trace of the opt-in; a smoke test reads it
