@@ -146,7 +146,7 @@ def run_arm(model, tok, off: str | None) -> dict:
                 ex.release(req)
             ex.flush_cache()
             batch = ex.generate_batch([(ids, SamplingParams(max_new_tokens=32)) for ids in prompts + [random_ids(120, 33, *text)]])
-            # The batch is run so the batched verify and draft graphs execute under each arm, but its ids are NOT compared:
+            # The batch is run so the batched verify and draft graphs execute under each arm, and only its two repeatable requests are compared (items 0 and 2, in the test below):
             # on this tree a batch of 4 does not repeat run to run for the SAME arm, overlaps on or off (measured 2026-12-01,
             # one process: all-off against all-off and all-on against all-on each differ in the two random-token requests,
             # while single requests and the stored K/V are identical in every arm). An assertion on it fails for no overlap.
@@ -196,6 +196,10 @@ def test_a_switch_off_gives_the_same_ids_and_the_same_stored_kv(arms, off):
     on, arm = arms[None], arms[off]
     assert arm["streams"] == {name: name != off for name in SWITCHES}  # only this overlap was off
     assert arm["ids"] == on["ids"]
+    # Batched decode: the two batch requests that repeat run to run (the chat prompt and the one past the indexer's budget;
+    # items 0 and 2 in every control of 2026-12-01). The two short random-token requests do not repeat and are not compared.
+    for k in (0, 2):
+        assert arm["batch_ids"][k] == on["batch_ids"][k], f"batch request {k} differs with {off} off"
     for request, (a, b) in enumerate(zip(arm["kv"], on["kv"], strict=True)):
         differ = [i for i, (x, y) in enumerate(zip(a, b, strict=True)) if not torch.equal(x, y)]
         assert not differ, f"request {request}: attention K/V tensors {differ[:8]} differ with {off} off"
