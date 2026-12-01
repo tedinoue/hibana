@@ -198,6 +198,13 @@ class MoeLayer:
             return out
         return finish
 
+    def _join(self, x: torch.Tensor) -> None:
+        """The routed experts raised before finish(): the side stream may still be reading x and writing the shared
+        expert's output. Join it, as finish() would have, so that whatever reuses that memory is queued behind it."""
+        side = self._side.get(x.device) if x.is_cuda else None
+        if side is not None:
+            torch.cuda.current_stream(x.device).wait_stream(side)
+
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
         ids, weights = self.route(x, ctx)
@@ -208,11 +215,19 @@ class MoeLayer:
             from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
             finish = self._shared(x)
-            pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
+            try:
+                pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
+            except BaseException:
+                self._join(x)
+                raise
             shared = finish()
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
         finish = self._shared(x)
-        routed = self.routed(x, ids, weights)
+        try:
+            routed = self.routed(x, ids, weights)
+        except BaseException:
+            self._join(x)
+            raise
         shared = finish()  # SiLU-mul inside the down projection's quantization
         return moe_combine(routed, shared, x, self.shared_gate_vec)
