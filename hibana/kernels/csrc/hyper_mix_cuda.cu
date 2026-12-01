@@ -221,6 +221,22 @@ torch::Tensor dispatch_mix(
 
 }  // namespace
 
+// The kernels below read raw pointers: a tensor on the host, of another type, another shape or a strided view would
+// be read as garbage or out of bounds, so every input is checked here (2026-12-01 review).
+static void check_mix_inputs(const char* fn, const torch::Tensor& normed, const torch::Tensor& w_down, const torch::Tensor& s_down,
+                             const torch::Tensor& w_up, const torch::Tensor& s_up, int64_t hidden) {
+  TORCH_CHECK(normed.is_cuda() && w_down.is_cuda() && s_down.is_cuda() && w_up.is_cuda() && s_up.is_cuda(), fn, ": every tensor must be on CUDA");
+  TORCH_CHECK(normed.dim() == 2 && normed.scalar_type() == at::kBFloat16 && normed.is_contiguous(), fn, ": normed must be contiguous BF16 [M, K]");
+  const int64_t K = normed.size(1);
+  TORCH_CHECK(hidden > 0 && K == 4 * hidden && K % 16 == 0, fn, ": normed must hold 4 streams of `hidden` columns, a multiple of 16 (K ", K, ", hidden ", hidden, ")");
+  TORCH_CHECK(w_down.dim() == 2 && w_down.size(0) == 320 && w_down.size(1) == K && w_down.element_size() == 1 && w_down.is_contiguous(),
+              fn, ": w_down must be contiguous one-byte [320, K]");
+  TORCH_CHECK(w_up.dim() == 2 && w_up.size(0) == K && w_up.size(1) == 320 && w_up.element_size() == 1 && w_up.is_contiguous(),
+              fn, ": w_up must be contiguous one-byte [4 * hidden, 320]");
+  TORCH_CHECK(s_down.numel() >= 1 && s_up.numel() >= 1 && s_down.scalar_type() == at::kFloat && s_up.scalar_type() == at::kFloat,
+              fn, ": the scales must be FP32");
+}
+
 torch::Tensor hyper_mix_fp8(
     torch::Tensor normed,
     torch::Tensor w_down,
@@ -230,6 +246,7 @@ torch::Tensor hyper_mix_fp8(
     int64_t hidden) {
   const int M = static_cast<int>(normed.size(0));
   TORCH_CHECK(w_down.size(0) == 320, "hyper_mix_fp8 supports rank==320");
+  check_mix_inputs("hyper_mix_fp8", normed, w_down, s_down, w_up, s_up, hidden);
   switch (M) {
     case 1: return dispatch_mix<1>(normed, w_down, s_down, w_up, s_up, static_cast<int>(hidden));
     case 2: return dispatch_mix<2>(normed, w_down, s_down, w_up, s_up, static_cast<int>(hidden));
