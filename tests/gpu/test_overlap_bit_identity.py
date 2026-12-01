@@ -3,8 +3,9 @@ Flash-Next v1.4.0) give the bits of running the same work in order: each with it
 (HIBANA_MOE_OVERLAP, HIBANA_QSA_QKV_OVERLAP, HIBANA_GDN_CONV_OVERLAP; EngineConfig's moe_overlap, qsa_qkv_overlap,
 gdn_conv_overlap).
 
-WRITTEN WITHOUT A GPU AND NEVER RUN. Another job owned the GPU when these overlaps were ported, so nothing here has
-executed: expect to fix the test before trusting a failure, and do not read a pass that was never observed into it.
+Run on the GPU 2026-12-01. As first written it also compared the ids of a batch of 4 and failed on all three switches;
+a control showed the batch differs between two runs of the same arm with every overlap off, so that comparison was
+removed (see run_arm). What is compared is repeatable: single-request ids and the stored K/V bytes.
 
 Two levels:
 - MoeLayer alone on random weights (the style of test_w3_moe.py): the layer output's bits, eager and graph-captured, one row
@@ -110,7 +111,7 @@ def chat(tok, text: str) -> list[int]:
 
 def run_arm(model, tok, off: str | None) -> dict:
     """Every overlap on, or `off` switched off: capture this arm's graphs, decode three requests one at a time (the bytes
-    their attention layers stored, read before release) and four together."""
+    their attention layers stored, read before release) and four together (run, not compared)."""
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine.executor import Executor
     from hibana.engine.prompts import random_ids
@@ -145,7 +146,11 @@ def run_arm(model, tok, off: str | None) -> dict:
                 ex.release(req)
             ex.flush_cache()
             batch = ex.generate_batch([(ids, SamplingParams(max_new_tokens=32)) for ids in prompts + [random_ids(120, 33, *text)]])
-            out["ids"] += [list(r.output_ids) for r in batch]
+            # The batch is run so the batched verify and draft graphs execute under each arm, but its ids are NOT compared:
+            # on this tree a batch of 4 does not repeat run to run for the SAME arm, overlaps on or off (measured 2026-12-01,
+            # one process: all-off against all-off and all-on against all-on each differ in the two random-token requests,
+            # while single requests and the stored K/V are identical in every arm). An assertion on it fails for no overlap.
+            out["batch_ids"] = [list(r.output_ids) for r in batch]
             assert ex.spec.emitted > emitted  # speculative rounds ran: the verify forwards are in the comparison
             ex.flush_cache()
         finally:
