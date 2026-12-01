@@ -6,11 +6,12 @@ deployed tokenizer and stay in that fixture.
 from types import SimpleNamespace
 
 from hibana.engine import think_guard as tg
+from hibana.engine.sampler import SamplingParams
 
 
-def _stream(ids, initial=(), chunk=8):
-    params = SimpleNamespace(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,), ignore_eos=False)
-    req = SimpleNamespace(prompt_ids=[], output_ids=list(initial), params=params)
+def _stream(ids, initial=(), chunk=8, prompt=(), params=None):
+    params = params or SimpleNamespace(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,), ignore_eos=False)
+    req = SimpleNamespace(prompt_ids=list(prompt), output_ids=list(initial), params=params)
     for start in range(0, len(ids), chunk):
         emitted = ids[start:start + chunk]
         revised = tg.apply_think_guard(req, emitted, enabled_override=True)
@@ -37,3 +38,12 @@ def test_tool_call_rounds_are_never_rewritten():
                           ((), [760, tg._TOOL_OPEN_ID, *args, tg._TOOL_CLOSE_ID])):
         req, change = _stream(rest, initial)
         assert change is None and req.output_ids == [*initial, *rest]
+
+
+def test_latching_exact_acceptance_leaves_the_callers_params_alone():
+    # one SamplingParams can serve several requests (n choices); the latch is this request's alone
+    params = SamplingParams(max_new_tokens=4096, temperature=1.0, accept_soft=0.5, stop_token_ids=(tg._EOS_ID,))
+    req, change = _stream([*range(1000, 1071), tg._EOS_ID], prompt=[tg._OPEN_ID], params=params)
+    assert change == {"out_tokens": 72, "token": tg._CLOSE_ID}  # premature EOS inside <think>: rescued, exact from here
+    assert req.params.accept_soft == 0.0 and params.accept_soft == 0.5
+    assert req.params == SamplingParams(max_new_tokens=4096, temperature=1.0, stop_token_ids=(tg._EOS_ID,))

@@ -22,6 +22,7 @@ Adds on top of THINK_GUARD v3:
 from __future__ import annotations
 
 import collections
+import dataclasses
 import os
 import sys
 
@@ -298,7 +299,7 @@ def _log(r, msg: str) -> None:
 def _latch_exact(r) -> None:
     params = getattr(r, "params", None)
     if params is not None and not getattr(params, "greedy", False) and getattr(params, "accept_soft", 0.0) > 0.0:
-        params.accept_soft = 0.0
+        r.params = dataclasses.replace(params, accept_soft=0.0)  # a copy: the caller's params may serve other requests
 
 
 def think_close_bias(r) -> float:
