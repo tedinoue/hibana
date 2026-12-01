@@ -68,3 +68,12 @@ def test_unwired_bucket_does_not_publish_another_buckets_rows():
     finally:
         attention.QSA_GUIDE.clear()
     assert requests[0].proposer_state.qsa_guide_pages is None
+
+
+def test_a_new_proposer_starts_with_no_stashed_selections():
+    attention.QSA_GUIDE[6, 3] = (torch.zeros((6, 8), dtype=torch.int32),)  # an earlier engine's, in this process
+    try:
+        MtpProposer(_Head(), ProposerContext(torch.device('cpu'), 4, 512), k=2)
+        assert not attention.QSA_GUIDE
+    finally:
+        attention.QSA_GUIDE.clear()

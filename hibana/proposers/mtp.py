@@ -115,6 +115,7 @@ class MtpProposer:
         self.qsa_guide_width = cfg.mtp_qsa_guide_width
         self.qsa_guide_min_context = cfg.mtp_qsa_guide_min_context
         self._qsa_guide_logged = False
+        QSA_GUIDE.clear()  # process-wide: an engine built earlier in this process left its own tensors in it
         self._guide_wired = set()  # the (rows, steps) buckets whose feedback pass copies the target's selection
         self.feedback_bucket = None  # the bucket of the feedback pass being published (set by its caller for a replay)
         self.sample_width = CANDIDATES
