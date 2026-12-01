@@ -37,3 +37,20 @@ def test_two_processes_packing_at_once_write_their_own_temporary_file(pack, tmp_
         cache.unlink()
     assert len(written) == 2 and written[0] != written[1]
     assert list(cache.parent.iterdir()) == []  # each temporary was renamed into place
+
+
+@pytest.mark.parametrize("parent", ["", "no-such-directory"])
+def test_a_missing_file_at_the_users_path_is_an_error(pack, tmp_path, monkeypatch, parent):
+    """Not stock weights re-quantized and saved under the mistyped name (or torch.save's RuntimeError for its directory)."""
+    missing = tmp_path / parent / "mistyped-w3exp.pt"
+    monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS_PATH", str(missing))
+    with pytest.raises(FileNotFoundError, match="mistyped-w3exp.pt"):
+        pack()
+    assert not missing.exists()
+
+
+def test_the_users_file_is_loaded(pack, tmp_path, monkeypatch):
+    stock = pack()
+    built = tmp_path / "results" / "w3-checkpoints" / "mtp-experts-w3-abcdef012345-v1.pt"
+    monkeypatch.setenv("HIBANA_MTP_W3_EXPERTS_PATH", str(built.rename(tmp_path / "mine.pt")))
+    assert torch.equal(pack().planes13, stock.planes13) and not built.exists()

@@ -155,6 +155,8 @@ class FlashNextMtpHead(MtpLayer):
         custom_w3 = os.environ.get("HIBANA_MTP_W3_EXPERTS_PATH", "").strip()
         cache_path = Path(custom_w3) if custom_w3 else (cache_dir / f"mtp-experts-w3-{t.model_revision[:12]}-v1.pt")
         if custom_w3:
+            if not cache_path.is_file():  # a mistyped path must not become stock experts packed and saved under that name
+                raise FileNotFoundError(f"HIBANA_MTP_W3_EXPERTS_PATH: no file at {cache_path}")
             print(f"  mtp: loading custom W3 routed experts from {cache_path}", flush=True)
         lv = _MTP_W3_CODEBOOK
         lut = w3.lut_of(lv)
