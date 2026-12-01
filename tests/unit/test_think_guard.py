@@ -47,3 +47,35 @@ def test_latching_exact_acceptance_leaves_the_callers_params_alone():
     assert change == {"out_tokens": 72, "token": tg._CLOSE_ID}  # premature EOS inside <think>: rescued, exact from here
     assert req.params.accept_soft == 0.0 and params.accept_soft == 0.5
     assert req.params == SamplingParams(max_new_tokens=4096, temperature=1.0, stop_token_ids=(tg._EOS_ID,))
+
+
+def test_a_tool_call_token_quoted_inside_thinking_does_not_switch_the_guards_off():
+    # quoted alone, and quoted as an opened-and-closed pair: both are thinking text
+    for quoted in ([tg._TOOL_OPEN_ID], [tg._TOOL_OPEN_ID, 900, tg._TOOL_CLOSE_ID]):
+        head = [*range(800, 820), *quoted, *range(820, 840)]
+        req, change = _stream([*head, *(list(range(1000, 1030)) * 110)], prompt=[tg._OPEN_ID])  # 3,300 looping tokens
+        assert change is not None and change["token"] == tg._CLOSE_ID and change["out_tokens"] < 400, (quoted, change)
+        assert req._tg_v2.phase == "visible"
+        req, change = _stream([*head, *range(10000, 13300)], prompt=[tg._OPEN_ID])  # no loop: the budget, 0.75 * 4096
+        assert change == {"out_tokens": 3072 + 48, "token": tg._CLOSE_ID}, (quoted, change)
+
+
+def test_a_tool_call_after_thinking_is_never_rewritten():
+    args = list(range(1000, 1030)) * 80
+    for think in ([*range(800, 805)],  # </think> and <tool_call> in one round
+                  [*range(800, 840)],  # in separate rounds
+                  [*range(800, 810), tg._TOOL_OPEN_ID, *range(810, 840)]):  # after a quoted <tool_call> in thinking
+        ids = [*think, tg._CLOSE_ID, 760, tg._TOOL_OPEN_ID, *args, tg._TOOL_CLOSE_ID]
+        req, change = _stream(ids, prompt=[tg._OPEN_ID])
+        assert change is None and req.output_ids == ids, len(think)
+        assert req._tg_v2.phase == "visible" and not req._tg_v2.in_tool_call
+
+
+def test_think_close_reaches_the_visible_phase_after_a_quoted_tool_call():
+    think = [*range(800, 840), tg._TOOL_OPEN_ID, *range(840, 900)]
+    call = [tg._TOOL_OPEN_ID, *range(1000, 1030), tg._TOOL_CLOSE_ID]
+    for visible in ([*range(2000, 2020)], [760, *call], [760, *call, *range(2000, 2020)]):
+        ids = [*think, tg._CLOSE_ID, *visible, tg._EOS_ID]
+        req, change = _stream(ids, prompt=[tg._OPEN_ID])
+        assert req._tg_v2.phase == "visible", visible
+        assert change is None and req.output_ids == ids, (visible, change)  # the turn's EOS is not rewritten to </think>

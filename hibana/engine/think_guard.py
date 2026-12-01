@@ -379,6 +379,11 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
 
 def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
     for tok in tokens:
+        if st.phase == "think":  # a <tool_call> token in thinking is quoted text: it opens no call, and </think> always ends the phase
+            st.think_tokens += 1
+            if tok == _CLOSE_ID:
+                st.phase = "visible"
+            continue
         if tok == _TOOL_OPEN_ID:
             st.in_tool_call = True
             st.in_code_fence = False
@@ -386,12 +391,7 @@ def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
         elif tok == _TOOL_CLOSE_ID:
             st.in_tool_call = False
             st.win = _PhaseWindow()
-        if st.phase == "think":
-            st.think_tokens += 1
-            if tok == _CLOSE_ID and not st.in_tool_call:
-                st.phase = "visible"
-        else:
-            st.vis_tokens += 1
+        st.vis_tokens += 1
 
 
 def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
@@ -411,7 +411,11 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     if st.stopped:
         return emitted
 
-    if st.in_tool_call or _TOOL_OPEN_ID in emitted:
+    tool_open = _TOOL_OPEN_ID in emitted
+    if tool_open and st.phase == "think":
+        # Quoted text unless it follows this round's </think>: the budget and repetition checks below still run.
+        tool_open = _CLOSE_ID in emitted and _TOOL_OPEN_ID in emitted[emitted.index(_CLOSE_ID):]
+    if st.in_tool_call or tool_open:
         _track_tool_round(st, emitted)
         return emitted
 
