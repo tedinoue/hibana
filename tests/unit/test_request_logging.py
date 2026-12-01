@@ -123,3 +123,72 @@ def test_completions_log_the_engine_counters(monkeypatch, capsys, stream):
     assert line["finish_reason"] == "length"
     assert line["ttft_ms"] == 250.0 and line["prefill_ms"] == 200.0 and line["decode_tok_s"] == 6.0
     assert (line["spec_rounds"], line["spec_accept_rate"], line["spec_emitted"], line["spec_relaxed"]) == (2, 0.5, 3, 1)
+
+
+# How a stream ended: a client that went away, and a stop string, are not a normal end (outside review, 2026-12-01).
+
+def _stream_lines(capsys, monkeypatch, body, updates, disconnect):
+    """POST a streamed /v1/completions straight through the ASGI app. With `disconnect` the client goes away once the
+    first body chunk is out; the engine request is then still unfinished (finish_reason "")."""
+    monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+
+    async def scenario():
+        queue = asyncio.Queue()
+        for update in updates:
+            queue.put_nowait(update)
+        ticket = SimpleNamespace(queue=queue, req=_request(finish_reason="", finished=False, t_finish=0.0, spec_rounds=0))
+        engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock(), healthy=True)
+        tok = SimpleNamespace(encode=Mock(), decode=lambda ids, **kw: "".join(map(str, ids)))
+        app = create_app(engine, tok, SimpleNamespace(), {})
+        payload = json.dumps({"prompt": [10, 11, 12], "stream": True, "max_tokens": 9, "temperature": 0, "ignore_eos": True, **body}).encode()
+        sent_body, first_chunk = False, asyncio.Event()
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await first_chunk.wait()
+            if not disconnect:
+                await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                first_chunk.set()
+
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+                 "path": "/v1/completions", "raw_path": b"/v1/completions", "query_string": b"", "root_path": "",
+                 "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())],
+                 "client": ("test", 1), "server": ("test", 80)}
+        await asyncio.wait_for(app(scope, receive, send), timeout=20)
+        assert engine.cancel.called
+    asyncio.run(scenario())
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+
+
+def test_a_client_that_leaves_a_stream_is_logged_as_cancelled(monkeypatch, capsys):
+    lines = _stream_lines(capsys, monkeypatch, {}, [([5], False, None)], disconnect=True)
+    assert len(lines) == 1, lines
+    assert lines[0]["status"] == 200 and lines[0]["finish_reason"] == "cancelled", lines
+    assert lines[0]["completion_tokens"] == 3 and "decode_tok_s" not in lines[0], lines
+
+
+def test_a_stream_ended_by_a_stop_string_is_logged_as_stop(monkeypatch, capsys):
+    # the server cancels the engine request itself here, so it is unfinished too: that must not read as a client leaving
+    lines = _stream_lines(capsys, monkeypatch, {"stop": ["6"]}, [([5], False, None), ([6, 7], False, None)], disconnect=False)
+    assert len(lines) == 1 and lines[0]["finish_reason"] == "stop", lines
+
+
+def test_a_cancelled_request_is_logged_and_still_cancelled(monkeypatch):
+    # uvicorn's StreamingResponse swallows the cancellation; other ASGI servers deliver it to the middleware
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise asyncio.CancelledError()
+    monkeypatch.delenv("HIBANA_LOG_REQUESTS", raising=False)
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b""}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), pytest.raises(asyncio.CancelledError):
+        asyncio.run(RequestLogMiddleware(app)(scope, _receive, _send))
+    lines = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert len(lines) == 1 and lines[0]["status"] == 200 and lines[0]["error"] == "CancelledError", lines

@@ -102,6 +102,9 @@ class RequestLogMiddleware:
         except Exception as exc:  # a 500 still gets a line, with the exception in it
             error = f"{type(exc).__name__}: {exc}"
             raise
+        except asyncio.CancelledError:  # a BaseException: the server dropped the request (client gone, shutdown)
+            error = "CancelledError"
+            raise
         finally:
             line = {
                 "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -222,7 +225,10 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             async for event in events:
                 yield event
         finally:
-            _request_stats(http, ticket, getattr(ticket.req, "finish_reason", ""))  # never raises: a log line must not skip the cancel
+            # A stream that stops before the engine finished the request was ended by a stop string or an engine error
+            # (the generator recorded which) or by the client going away: no exception reaches here or the middleware.
+            said = (getattr(getattr(http, "state", None), "log", None) or {}).get("finish_reason")
+            _request_stats(http, ticket, said or getattr(ticket.req, "finish_reason", "") or "cancelled")  # never raises: a log line must not skip the cancel
             engine.cancel(ticket)
 
     async def _collect(ticket: Ticket, detok: Detokenizer, http: HttpRequest | None) -> tuple[list[int], str, str]:
@@ -299,6 +305,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             except asyncio.TimeoutError:
                 continue
             if reason == "error":
+                _request_stats(http, ticket, "error")
                 raise EngineUnavailable("engine unavailable")
             out += new
             read = detok._read
@@ -306,6 +313,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             marks = _think_marks(tok, out[read:detok._read]) if delta_text else (() if think_close.ACTIVE else None)
             if detok.stopped:
                 engine.cancel(ticket)
+                _request_stats(http, ticket, "stop")
                 finished, reason = True, "stop"
             r_delta, c_delta = _feed(rp, delta_text, marks)
             if finished:
@@ -421,12 +429,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     except asyncio.TimeoutError:
                         continue
                     if reason == "error":
+                        _request_stats(http, ticket, "error")
                         yield 'data: {"error": {"message": "engine unavailable", "type": "server_error"}}\n\n'
                         break
                     out += new
                     detok.update(out)
                     if detok.stopped:
                         engine.cancel(ticket)
+                        _request_stats(http, ticket, "stop")
                         finished, reason = True, "stop"
                     yield f"data: {json.dumps({'text': detok.text, 'output_ids': out, 'meta_info': meta(len(out), reason if finished else None)})}\n\n"
                     if finished:
@@ -476,12 +486,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     except asyncio.TimeoutError:
                         continue
                     if reason == "error":
+                        _request_stats(http, ticket, "error")
                         yield 'data: {"error": {"message": "engine unavailable", "type": "server_error"}}\n\n'
                         break
                     out += new
                     delta = detok.update(out)
                     if detok.stopped:
                         engine.cancel(ticket)
+                        _request_stats(http, ticket, "stop")
                         finished, reason = True, "stop"
                     chunk = {"id": cid, "object": "text_completion", "created": created, "model": response_model,
                              "choices": [{"index": 0, "text": delta, "finish_reason": reason if finished else None}]}
