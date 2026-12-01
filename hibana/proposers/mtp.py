@@ -39,6 +39,16 @@ def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
     return head.draft_head.argmax(head.head_input(hidden))
 
 
+def stored_identity(head) -> tuple:
+    """What the draft KV rows stored with a prefix depend on besides the target: the draft KV's dtype and the head's
+    own weights when they are not the checkpoint's. Empty for the stock head with BF16 KV, so those stores keep
+    upstream's identity. The routed experts (FP8 or 3-bit) are not in it: no stored row passes through them
+    (`write_kv` stops at the attention's k and v)."""
+    fp8 = getattr(getattr(head, "kv", None), "dtype", None) is torch.float8_e4m3fn
+    weights = getattr(head, "weights_identity", None)
+    return (("draft-kv-fp8",) if fp8 else ()) + (("draft-weights", weights) if weights else ())
+
+
 CANDIDATES = 16  # a sampled MTP draft's law lives on the draft head's 16 best tokens (the 2-bit head's rescored shortlist)
 
 
@@ -131,7 +141,9 @@ class MtpProposer:
         self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
         target = getattr(head, 'target', DEFAULT_TARGET)
         self.target = target
-        self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
+        self.stored_identity = stored_identity(head)  # also in the SSD store's root (Executor._cache_identity)
+        self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1",
+                               *self.stored_identity)
         self.cache_hits = self.cache_fallbacks = 0
 
     def auxiliary_codec(self):

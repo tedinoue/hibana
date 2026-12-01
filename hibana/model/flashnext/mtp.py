@@ -64,6 +64,12 @@ def _draft_env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip() if fork.draft() else default
 
 
+def _file_identity(path: str) -> str:
+    """A weight file by path, size and modification time (a stat, as `snapshot_identity`)."""
+    st = os.stat(path)
+    return f"{os.path.abspath(path)}:{st.st_size}:{st.st_mtime_ns}"
+
+
 class _OverlayWeights:
     def __init__(self, base, sd: dict[str, torch.Tensor]):
         self._base = base
@@ -115,6 +121,8 @@ class FlashNextMtpHead(MtpLayer):
         if mtp_weights_path:
             sd = torch.load(mtp_weights_path, map_location="cpu", weights_only=True)
             w = _OverlayWeights(w, sd)
+            # these tensors project the draft KV: the SSD store must not restore the stock head's rows, or another file's
+            self.weights_identity = _file_identity(mtp_weights_path)
             print(f"  mtp: overlaid {len(w._overrides)} distilled body tensors from {mtp_weights_path}", flush=True)
         t = self.target = getattr(model, "full_target", model.target)
         self.tensor_parallel = t is not model.target

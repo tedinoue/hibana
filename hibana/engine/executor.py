@@ -368,6 +368,11 @@ class Executor:
         arithmetic = getattr(self.model, "arithmetic_identity", None)
         if arithmetic is not None:
             identity["arithmetic"] = arithmetic
+        # the draft KV rows stored with the target's blocks (`stored_pages`): the proposer's codec identity only keys
+        # its hidden row, so without this another head's rows are restored. Stock head, BF16 draft KV: nothing added
+        draft = getattr(getattr(getattr(self, "spec", None), "proposer", None), "stored_identity", None)
+        if draft:
+            identity["draft"] = list(draft)
         return identity
 
     def enable_ssd_tier(self, log=None) -> None:
