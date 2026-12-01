@@ -328,6 +328,7 @@ class AcceptGraphs:
             r.spec_proposed += k
             r.spec_accepted += a
             r.spec_emitted += count
+        spec.proposer.feedback_bucket = (size, s)  # the graph replayed: an MTP proposer publishes what THAT graph wrote
         spec.proposer.accepted_publish(reqs, outputs)
         spec.rounds += 1
         t3 = time.perf_counter()

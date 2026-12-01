@@ -115,6 +115,8 @@ class MtpProposer:
         self.qsa_guide_width = cfg.mtp_qsa_guide_width
         self.qsa_guide_min_context = cfg.mtp_qsa_guide_min_context
         self._qsa_guide_logged = False
+        self._guide_wired = set()  # the (rows, steps) buckets whose feedback pass copies the target's selection
+        self.feedback_bucket = None  # the bucket of the feedback pass being published (set by its caller for a replay)
         self.sample_width = CANDIDATES
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
@@ -394,11 +396,17 @@ class MtpProposer:
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
         fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
+        self.feedback_bucket = (b, steps)
         if self.qsa_guide:
+            # This runs at graph CAPTURE: with no selection stashed for the bucket yet, its graph never writes
+            # fb["guide"], so accepted_publish must not read it (zeros, or another bucket's rows of another request).
             entry = QSA_GUIDE.get((b * steps, steps))
             if entry is not None:
                 guide_rows = torch.arange(b, device=starts.device) * steps + (counts - 1).clamp(min=0)
                 fb["guide"][:b].copy_(entry[0][guide_rows, :self.qsa_guide_width])
+                self._guide_wired.add((b, steps))
+            else:
+                self._guide_wired.discard((b, steps))
 
     def accepted_publish(self, requests, emitted):
         """The host half of `_accepted` after the device feedback pass landed: the pending input."""
@@ -410,7 +418,7 @@ class MtpProposer:
             if not 1 <= count <= self.k + 1 or state.draft_pos != req.committed_len - count:
                 raise ValueError("MTP feedback does not follow the pending input")
             state.last_hidden = last[i]
-            if (self.qsa_guide and not getattr(req, "media", None)
+            if (self.qsa_guide and self.feedback_bucket in self._guide_wired and not getattr(req, "media", None)
                     and req.context_len > self.qsa_guide_min_context):
                 state.qsa_guide_pages = fb["guide"][i].clone()
             state.pending_token = None if req.finished else int(tokens[-1])
