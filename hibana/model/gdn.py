@@ -261,7 +261,7 @@ class GatedDeltaNet:
             return self._window_out(core, z, x.shape[0], verify=True)
         return self._finish(core, z, x.shape[0], verify=True)
 
-    def _verify_core(self, mixed_qkv, z, b, a, ctx):
+    def _verify_core(self, mixed_qkv, z, b, a, ctx, after_conv=None):
         s_len = ctx.verify_steps
         ragged = ctx.verify_rows_seq is not None  # sequences of their own lengths, packed (cu_seqlens)
         conv_states = ctx.state_pool.conv[self.layer_id]
@@ -270,6 +270,8 @@ class GatedDeltaNet:
                                ctx.verify_conv_windows[self.layer_id], s_len,
                                rows_seq=ctx.verify_rows_seq, rows_pos=ctx.verify_rows_pos)
         q, k, v = self._split_heads(conv.reshape(1, mixed_qkv.shape[0], self.conv_dim))
+        if after_conv is not None:  # Flash-Next's overlap (model/flashnext/gdn.py): joins the side stream that projected z, b and a, before they are read
+            after_conv()
         window = _window(ctx)
         if window is not None:  # records into the round's ring; `_window_out` finishes the output
             ring = ctx.verify_replay[self.layer_id]

@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import torch
 
+from hibana import fork
+from hibana.engine.config import current
 from hibana.kernels.fla.layernorm_gated import rms_norm_gated
 from hibana.model.flashnext.linear import TrunkLinear
-from hibana.model.gdn import GatedDeltaNet
+from hibana.model.gdn import GatedDeltaNet, _window
 from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
 
@@ -64,6 +66,41 @@ class FlashNextGdn(GatedDeltaNet):
             z = self.in_z(x)
         b, a = self._project_ba(x)
         return mixed_qkv, z, b, a
+
+    _side: dict = {}  # arithmetic group (HIBANA_FORK=on, fast/throughput): one side stream per device for verify's z, b and a projections
+
+    def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
+        """Recipe patch 0016 (prestonlogan's Flash-Next v1.4.0): when both input projections take their 3-bit copies, the
+        arithmetic group projects z, b and a on a side stream while in_qkv and the verify convolution run on the current
+        one, and joins it before the recurrence reads them (`_verify_core`'s `after_conv`), also when anything raises. The
+        bits are `_project`'s: one input quantization, the same GEMMs; each stream has its own split-K workspace
+        (`w3._workspace`). The FP8 projections are left in order: their GEMM's workspace is one per device. Otherwise
+        the parent's verify, as upstream. HIBANA_GDN_CONV_OVERLAP=0 turns the overlap off (an A/B switch)."""
+        rows = x.reshape(-1, x.shape[-1]).shape[0]
+        if not (fork.arith() and x.is_cuda and current().gdn_conv_overlap and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows)):
+            return super().verify(x, ctx, x_q)
+        from hibana.kernels import w3
+        cur = torch.cuda.current_stream(x.device)
+        side = self._side.get(x.device)
+        if side is None:
+            side = self._side[x.device] = torch.cuda.Stream(x.device)
+        # as `_project`: both 3-bit copies read one quantization of the input
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        xq, xs = w3.quant_groups(flat)
+        side.wait_stream(cur)
+        try:
+            with torch.cuda.stream(side):
+                z = w3.w3_linear(xq, self.in_z.w3, xs).reshape(*x.shape[:-1], self.in_z.out_features)
+                b, a = self._project_ba(x)
+            mixed_qkv = w3.w3_linear(xq, self.in_qkv.w3, xs).reshape(*x.shape[:-1], self.in_qkv.out_features)
+            core = self._verify_core(mixed_qkv, z, b, a, ctx, after_conv=lambda: cur.wait_stream(side))
+        except BaseException:
+            cur.wait_stream(side)  # the side stream may still be reading x: queue whatever reuses that memory behind it
+            raise
+        # the parent's verify from here
+        if _window(ctx) is not None:
+            return self._window_out(core, z, x.shape[0], verify=True)
+        return self._finish(core, z, x.shape[0], verify=True)
 
     def _window_norm(self, z):
         """The window kernel's epilogue: the gated RMS norm with this model's gate, then the input quantization of the out

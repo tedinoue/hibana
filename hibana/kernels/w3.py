@@ -258,7 +258,7 @@ def _module():
     return load(name=f"hibana_w3_gemm_{revision}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
 
 
-_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_WORKSPACE: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}  # by device, or (device, stream handle): `_workspace`
 # Split-K factor per (N, K, rows): profiling/w3_bench.py on GB10. More blocks help the weight stream
 # at 16 rows; at 64 rows the partial-sum traffic and the tensor-core work per block argue for fewer splits.
 SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
@@ -321,11 +321,17 @@ def wide_for(n: int, k: int, m: int) -> tuple[int, int] | None:
 
 
 def _workspace(device: torch.device, floats: int, blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
-    ws, counters = _WORKSPACE.get(device, (None, None))
+    # Recipe patch 0016 (prestonlogan's Flash-Next v1.4.0): the fork's arithmetic group runs 3-bit GEMMs on side streams
+    # beside others on the current one (Flash-Next's GDN in_z beside in_qkv), and two split-K launches at once must not
+    # share partial sums and block counters: one workspace per CUDA stream there. Keyed by the stream's handle, so stream
+    # objects that share a handle (torch's pool) share a workspace, which is right: their launches run in turn. A graph
+    # bakes in the workspace of the stream each launch was captured on. Upstream: one per device.
+    key = (device, torch.cuda.current_stream(device).cuda_stream) if device.type == "cuda" and fork.arith() else device
+    ws, counters = _WORKSPACE.get(key, (None, None))
     if ws is None or ws.numel() < floats or counters.numel() < blocks:
         ws = torch.empty(max(floats, 8 << 20), dtype=torch.float32, device=device)
         counters = torch.zeros(max(blocks, 4096), dtype=torch.int32, device=device)
-        _WORKSPACE[device] = (ws, counters)
+        _WORKSPACE[key] = (ws, counters)
     return ws, counters
 
 
