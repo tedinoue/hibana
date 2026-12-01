@@ -464,3 +464,15 @@ def test_the_fork_defaults_no_draft_shortlist_tensor_parallel(distilled):
     e = resolve(distilled, "flashnext", "fast", tp=2).engine_env(None)
     assert e.get("HIBANA_DRAFT_VOCAB", "0") == "0"  # the engine refuses a reduced draft vocabulary on two Sparks
     assert e["HIBANA_MTP_W3_EXPERTS"] == "1"
+
+
+def test_a_step_cost_the_user_set_survives_the_fork_default(distilled, tmp_path, monkeypatch):
+    monkeypatch.delenv("HIBANA_SPEC_STEP_COST", raising=False)
+    cost = lambda env, overrides=None: resolve(env, "flashnext", "fast", overrides).engine_env(None)["HIBANA_SPEC_STEP_COST"]  # noqa: E731
+    assert cost(distilled) == "0.055"  # nothing set: the distilled head's price replaces the profile's
+    assert cost(distilled, {"HIBANA_SPEC_STEP_COST": "0.10"}) == "0.10"
+    assert cost({**distilled, "HIBANA_SPEC_STEP_COST": "0.10"}) == "0.10"
+    (tmp_path / "file.env").write_text("HIBANA_SPEC_STEP_COST=0.10\n")
+    assert cost({**distilled, "HIBANA_CONFIG_FILE": str(tmp_path / "file.env")}) == "0.10"
+    monkeypatch.setenv("HIBANA_SPEC_STEP_COST", "0.2")  # the calling process's environment is not this arm's
+    assert cost(distilled) == "0.055"

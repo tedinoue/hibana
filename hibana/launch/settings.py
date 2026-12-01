@@ -385,6 +385,7 @@ class Settings:
     ssd: Path | None                # the SSD tier's directory when HIBANA_SSD=1
     warnings: list[str] = field(default_factory=list)
     tp: int = 1                     # the Spark count this was resolved for
+    chosen: frozenset[str] = frozenset()  # the settings resolve() was given a value for (environment, config file, overrides)
 
     def get(self, key: str, default: str = "") -> str:
         return self.values.get(key) or default
@@ -444,7 +445,7 @@ class Settings:
                         env.setdefault("HIBANA_DRAFT_VOCAB", "98304")
                     # adaptive depth only where the profile already uses it (fast's 0.14 is for the stock head);
                     # a profile with fixed depth (exact) keeps it
-                    if env.get("HIBANA_SPEC_STEP_COST") and "HIBANA_SPEC_STEP_COST" not in os.environ:
+                    if env.get("HIBANA_SPEC_STEP_COST") and "HIBANA_SPEC_STEP_COST" not in self.chosen:
                         env["HIBANA_SPEC_STEP_COST"] = "0.055"
                 else:
                     self.warnings.append(f"HIBANA_FORK=on: no distilled MTP head in {self.w3_root}; the stock head drafts")
@@ -649,4 +650,5 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     return Settings(target=name, profile=profile, values=values, port=int(values["HIBANA_PORT"]),
                     host=values.get("HIBANA_HOST", "127.0.0.1"), service=values["HIBANA_SERVICE"], results=results,
                     hf_cache=hf_cache, model_cache=model_cache, max_context=max_context, traces=trace_dir,
-                    draft_dir=draft_dir, ssd=ssd, tp=tp)
+                    draft_dir=draft_dir, ssd=ssd, tp=tp,
+                    chosen=frozenset(k for k, v in {**user, **(overrides or {})}.items() if v != ""))
