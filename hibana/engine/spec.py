@@ -686,6 +686,8 @@ class SpecDecoder:
             if think_bias and fork.arith():  # host path: add the </think> bias unless the device decision graph already did
                 with torch.inference_mode():
                     for _i, _req in enumerate(reqs):
+                        if _req.params.greedy:  # an all-greedy batch gets no bias, so a greedy row here gets none either
+                            continue
                         _tb = _think_close_bias(_req)
                         if _tb > 0.0:
                             z[_i, :, _TG_CLOSE_ID].add_(_tb)
