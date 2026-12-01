@@ -10,11 +10,11 @@ capture-safe (static shapes, no host syncs).
 
 from __future__ import annotations
 
-import os
 import torch
 import triton
 import triton.language as tl
 
+from hibana.engine.config import current
 from hibana.kernels.qsa.selection import _eighths
 
 
@@ -490,9 +490,10 @@ def route_budget(logits: torch.Tensor, k: int, keep: int, budget: int, slots: to
     r, e = logits.shape
     from hibana import fork
     fast = fork.arith()  # recipe 0004's route settings; upstream (standard) reads none of them
-    cands = int(os.environ.get("HIBANA_ROUTE_CANDIDATES", str(ROUTE_CANDIDATES)) or ROUTE_CANDIDATES) if fast else ROUTE_CANDIDATES
-    parseval = fast and os.environ.get("HIBANA_ROUTE_PARSEVAL", "0") == "1"
-    beta = float(os.environ.get("HIBANA_ROUTE_BETA", "0.0") or "0.0") if fast else 0.0
+    cfg = current()  # HIBANA_ROUTE_CANDIDATES, HIBANA_ROUTE_PARSEVAL, HIBANA_ROUTE_BETA
+    cands = cfg.route_candidates if fast and cfg.route_candidates is not None else ROUTE_CANDIDATES
+    parseval = fast and cfg.route_parseval
+    beta = cfg.route_beta if fast else 0.0
     block, cp = triton.next_power_of_2(e), triton.next_power_of_2(cands)
     nw = block // 32
     dev = logits.device

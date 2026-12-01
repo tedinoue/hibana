@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from hibana import fork
+from hibana.engine import config
 from hibana.kernels import flashnext_fused, hyper_mix_cuda
 from hibana.model.flashnext.hyper import HyperConnection
 
@@ -16,6 +17,7 @@ def route(monkeypatch, rows: int, setting: str | None, arith: bool) -> str:
         monkeypatch.delenv("HIBANA_HYPER_MIX_CUDA", raising=False)
     else:
         monkeypatch.setenv("HIBANA_HYPER_MIX_CUDA", setting)
+    monkeypatch.setattr(config, "_installed", None)  # the engine reads the environment once: here, at the first current()
     monkeypatch.setattr(flashnext_fused, "gate_mean", lambda *a, **k: "upstream")
     monkeypatch.setattr(hyper_mix_cuda, "hyper_mix_fp8_cuda", lambda *a, **k: "fork")
     linear = lambda *a, **k: None  # noqa: E731

@@ -84,13 +84,13 @@ class HyperConnection:
             mixed = hyper_prefill.mix(normed.nq, normed.xs, normed.rstd, hyper, self.down, self.up, self.norm, self.hidden)
             return mixed, (hyper, normed)
         if self.fused:
-            import os as _hm_os
+            from hibana.engine.config import current
             from hibana.kernels import flashnext_fused as fk
             normed, parts = normed if normed is not None else fk.grouped_gemma_rms(hyper, self.norm, self.eps, self.hidden, amax=True)
             from hibana import fork
             # the fork's arithmetic group only (read here, at the call: fork.py caches at first use), and never more
             # rows than hyper_mix_cuda's kernels serve (16)
-            _hm_max = min(int(_hm_os.environ.get("HIBANA_HYPER_MIX_CUDA", "0")), 16) if fork.arith() else 0
+            _hm_max = min(current().hyper_mix_cuda, 16) if fork.arith() else 0  # HIBANA_HYPER_MIX_CUDA
             if (
                 _hm_max > 0
                 and 1 <= normed.shape[0] <= _hm_max

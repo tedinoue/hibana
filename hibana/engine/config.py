@@ -185,6 +185,11 @@ class EngineConfig:
     verify_attention: str = "auto"            # HIBANA_VERIFY_ATTENTION: auto (kernels/csrc/verify_attn.cu where the 27B's NVFP4 cache qualifies) | fa2 (FlashInfer)
     kv_format: str = "fp8"                    # HIBANA_KV_FORMAT: fp8 | nvfp4 (4.5 bits a value) | sim-fp4, sim-k8v4, sim-bf16 (accuracy screens; kernels/kv_fp4.py)
     kv_pool_tokens: int | None = None         # HIBANA_KV_POOL_TOKENS: a fixed KV pool size, e.g. to compare the SSD tier on and off; unset: planned
+    # --- the fork's main-model arithmetic group (hibana/fork.py: each is read where it is used, behind fork.arith())
+    hyper_mix_cuda: int = 0                   # HIBANA_HYPER_MIX_CUDA: most rows of a decode-sized hyper-connection mix the fused CUDA kernel takes (it serves 16 at most; 0: off)
+    route_candidates: int | None = None       # HIBANA_ROUTE_CANDIDATES: router ranks a row's experts come from (unset: kernels/flashnext_fused.ROUTE_CANDIDATES)
+    route_parseval: bool = False              # HIBANA_ROUTE_PARSEVAL: recipe 0004's Parseval route selection
+    route_beta: float = 0.0                   # HIBANA_ROUTE_BETA: its beta (0: off)
     # --- the think guard (engine/think_guard.py: the fork's; read through think_guard's constants, resolved at first use)
     think_guard: bool = False                 # HIBANA_THINK_GUARD: the thinking budget and the repetition guard (the fork's arithmetic group only)
     think_open_id: int = 248068               # HIBANA_THINK_OPEN_ID: the <think> token
@@ -329,6 +334,10 @@ class EngineConfig:
             kv_format=_str(e, "HIBANA_KV_FORMAT", "fp8"),
             verify_attention=_str(e, "HIBANA_VERIFY_ATTENTION", "auto"),
             kv_pool_tokens=_int(e, "HIBANA_KV_POOL_TOKENS", 0) or None,
+            hyper_mix_cuda=_int(e, "HIBANA_HYPER_MIX_CUDA", 0),
+            route_candidates=_int(e, "HIBANA_ROUTE_CANDIDATES", None),
+            route_parseval=_flag(e, "HIBANA_ROUTE_PARSEVAL"),
+            route_beta=_float(e, "HIBANA_ROUTE_BETA", 0.0),
             think_guard=_flag(e, "HIBANA_THINK_GUARD"),
             think_open_id=_int(e, "HIBANA_THINK_OPEN_ID", 248068),
             think_close_id=_int(e, "HIBANA_THINK_CLOSE_ID", 248069),
