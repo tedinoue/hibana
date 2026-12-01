@@ -180,10 +180,11 @@ class MoeLayer:
     def _shared(self, x: torch.Tensor):
         """Starts the shared expert and returns finish() -> its output. Upstream (HIBANA_FORK=off, or the exact profile) computes it in
         finish(), after the routed experts, as before. The arithmetic group launches it now on a side stream so it overlaps
-        the routed experts; finish() joins the side stream (captured into the same graph: the side stream forks from
-        and joins the current one, so the bits are unchanged)."""
+        the routing and the routed experts; finish() joins the side stream (captured into the same graph: the side stream
+        forks from and joins the current one, so the bits are unchanged). HIBANA_MOE_OVERLAP=0 keeps upstream's order under
+        the arithmetic group too (an A/B switch for bit-identity on the GPU)."""
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL
-        if not (fork.arith() and x.is_cuda):
+        if not (fork.arith() and x.is_cuda and current().moe_overlap):
             return lambda: self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
         cur = torch.cuda.current_stream(x.device)
         side = self._side.get(x.device)
@@ -199,23 +200,31 @@ class MoeLayer:
         return finish
 
     def _join(self, x: torch.Tensor) -> None:
-        """The routed experts raised before finish(): the side stream may still be reading x and writing the shared
-        expert's output. Join it, as finish() would have, so that whatever reuses that memory is queued behind it."""
+        """Routing or the routed experts raised before finish(): the side stream may still be reading x and writing the
+        shared expert's output. Join it, as finish() would have, so that whatever reuses that memory is queued behind it."""
         side = self._side.get(x.device) if x.is_cuda else None
         if side is not None:
             torch.cuda.current_stream(x.device).wait_stream(side)
 
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
-        ids, weights = self.route(x, ctx)
+        # Recipe patch 0012 (prestonlogan's Flash-Next v1.4.0): the shared expert starts before the routing, so the router's
+        # GEMM and top-k overlap it as the routed experts do. Routing reads x and ctx only, so ids and weights are the same
+        # either way. Upstream (and HIBANA_MOE_OVERLAP=0): `_shared` launches nothing here, and the kernel order stays
+        # route, routed experts, shared expert.
         from hibana.kernels.flashnext_fused import moe_combine, moe_combine_pairs
+        finish = self._shared(x)
+        try:
+            ids, weights = self.route(x, ctx)
+        except BaseException:
+            self._join(x)
+            raise
         if self.w3 is not None:
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip
-            from hibana.kernels.w3_moe import w3_moe
-            from hibana.kernels.w3_moe import WIDE_ROWS
             # prefill calls return the pairs in BF16: half the traffic of their widest tensor
-            finish = self._shared(x)
             try:
+                from hibana.kernels.w3_moe import w3_moe
+                from hibana.kernels.w3_moe import WIDE_ROWS
                 pairs = w3_moe(self.w3, x, ids, weights, pairs=True, pairs_bf16=x.shape[0] >= WIDE_ROWS)
             except BaseException:
                 self._join(x)
@@ -223,7 +232,6 @@ class MoeLayer:
             shared = finish()
             return moe_combine_pairs(pairs, ids.to(torch.int32).contiguous(), weights.float().contiguous(), shared, x, self.shared_gate_vec,
                                      self.w3.base, self.w3.experts)
-        finish = self._shared(x)
         try:
             routed = self.routed(x, ids, weights)
         except BaseException:
