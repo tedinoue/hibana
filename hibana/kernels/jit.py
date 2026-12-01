@@ -19,6 +19,9 @@ def _remove_unheld_lock(lock: Path) -> int:
         fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return 0
+    except PermissionError:  # another user's lock: not ours to check or remove; torch's own load waits on it
+        print(f"torch extension {lock.parent.name}: cannot open the lock to check it, leaving it in place", flush=True)
+        return 0
     try:
         held = os.fstat(fd)
         if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or held.st_size != 0:
@@ -28,7 +31,10 @@ def _remove_unheld_lock(lock: Path) -> int:
         except OSError as exc:
             if exc.errno == errno.EAGAIN:
                 return _BUSY
-            raise
+            # No lease to be had: another user's file (EACCES), a filesystem without leases (EINVAL, EOPNOTSUPP: NFS,
+            # FUSE, some overlayfs). Unknown is not abandoned and not a failed load: leave the lock, torch's load waits.
+            print(f"torch extension {lock.parent.name}: cannot check the lock ({errno.errorcode.get(exc.errno, exc.errno)}), leaving it in place", flush=True)
+            return 0
         try:
             current = lock.lstat()
         except FileNotFoundError:

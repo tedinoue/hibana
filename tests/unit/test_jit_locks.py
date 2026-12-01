@@ -3,11 +3,14 @@ process holds it, and every load logs the extension name first.
 
 The probe cases follow the recipe's bench/forum-followups-20261129/kernel_probe_fixture.py.
 """
+import errno
 import os
 import subprocess
 import sys
 import threading
 from pathlib import Path
+
+import pytest
 
 from hibana.kernels import jit
 
@@ -83,3 +86,39 @@ def test_every_torch_extension_loads_through_the_lock_check():
     direct = [p.relative_to(root).as_posix() for p in root.rglob("*.py")
               if p.name != "jit.py" and "cpp_extension import load" in p.read_text()]
     assert direct == []
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EINVAL, errno.EOPNOTSUPP])
+def test_probe_leaves_a_lock_it_cannot_check_to_torch(tmp_path, monkeypatch, capsys, code):
+    # another user's lock file (EACCES), or a filesystem with no leases (EINVAL, EOPNOTSUPP: NFS, FUSE, some overlayfs):
+    # not an error that aborts the load. The lock stays and torch's own load waits on it (outside review, 2026-12-01).
+    baton = tmp_path / "lock"
+    baton.touch()
+
+    def no_lease(fd, cmd, arg=0):
+        raise OSError(code, os.strerror(code))
+    monkeypatch.setattr(jit.fcntl, "fcntl", no_lease)
+    assert jit._remove_unheld_lock(baton) == 0
+    assert baton.exists()
+    assert "removed" not in capsys.readouterr().out
+
+
+def test_probe_leaves_a_lock_it_may_not_open_to_torch(tmp_path, monkeypatch):
+    baton = tmp_path / "lock"  # torch creates it 0755: another user cannot open it for writing
+    baton.touch()
+
+    def denied(path, flags, *args, **kwargs):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    monkeypatch.setattr(jit.os, "open", denied)
+    assert jit._remove_unheld_lock(baton) == 0
+    assert baton.exists()
+
+
+def test_probe_still_reports_a_held_lock_as_busy(tmp_path, monkeypatch):
+    baton = tmp_path / "lock"
+    baton.touch()
+
+    def held(fd, cmd, arg=0):
+        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+    monkeypatch.setattr(jit.fcntl, "fcntl", held)
+    assert jit._remove_unheld_lock(baton) == jit._BUSY and baton.exists()
