@@ -952,6 +952,32 @@ def expert_gemv_fused(w: torch.Tensor, scale: torch.Tensor, x: torch.Tensor, idx
 
 # ---- attention q/k norm + RoPE, v, and the KV write in one launch (the draft layer's rows) ----
 @triton.jit
+def _kv_fp8(x):
+    """A BF16 k/v value as the target's FP8 KV stores it (torch `.to(float8_e4m3fn)`, scale 1.0): saturate to +-448 in
+    FP32, then round to nearest even. Unclamped, Triton's rtne downcast can give NaN where torch saturates.
+    tests/gpu/test_kv_fp8_cast.py checks it against torch over all 65,536 BF16 bit patterns. A NaN stays NaN, as in torch:
+    the clamp alone sent all 254 BF16 NaN patterns to -448 (GPU, 11-30 14:47), which would hide a NaN in the draft KV."""
+    f = x.to(tl.float32)
+    c = tl.minimum(tl.maximum(f, -448.0), 448.0)
+    return tl.where(f != f, f, c).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+
+
+@triton.jit
+def _kv_fp8_cast_kernel(X, Y, N, BLOCK: tl.constexpr):
+    """`_kv_fp8` over a flat BF16 tensor: the exhaustive cast test's entry point (no other caller)."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < N
+    tl.store(Y + i, _kv_fp8(tl.load(X + i, mask=m)), mask=m)
+
+
+def kv_fp8_cast(x: torch.Tensor) -> torch.Tensor:
+    """The FP8 draft KV's cast applied to a flat BF16 tensor (for tests)."""
+    y = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    _kv_fp8_cast_kernel[(triton.cdiv(x.numel(), 1024),)](x, y, x.numel(), BLOCK=1024)
+    return y
+
+
+@triton.jit
 def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, stride_qt, stride_qh, stride_kc, stride_kh, eps,
                          HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, R: tl.constexpr, HALF: tl.constexpr,
                          FP8: tl.constexpr = False):
@@ -962,28 +988,25 @@ def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, s
     if h >= HQ + HKV:  # v: a copy into the cache
         hv = h - HQ - HKV
         v = tl.load(QKV + t * stride_t + HQ * 2 * D + HKV * D + hv * D + cols)
-        if FP8:  # an FP8 cache: the BF16 value rounded to nearest even (the target's FP8 KV, scale 1.0)
-            v = v.to(tl.float8e4nv, fp_downcast_rounding="rtne")
-        tl.store(VC + page * stride_kc + hv * stride_kh + cols, v)
+        if FP8:  # an FP8 cache: the target's FP8 KV cast (`_kv_fp8`, scale 1.0)
+            tl.store(VC + page * stride_kc + hv * stride_kh + cols, _kv_fp8(v))
+        else:
+            tl.store(VC + page * stride_kc + hv * stride_kh + cols, v)
     else:
-        # `qk_norm_rope._norm_rope_kernel`, its arithmetic unchanged; q to its own tensor, k into the cache
+        # `qk_norm_rope._norm_rope_kernel`, its arithmetic unchanged; q to its own tensor, k into the cache.
+        # The q and k output pointers stay apart (bf16 Q, bf16-or-fp8 KC): Triton cannot merge pointers of two element
+        # types from the two sides of a runtime branch, so each store picks its own (fix for the 11-30 GPU compile error).
         if h < HQ:
             base = QKV + t * stride_t + h * 2 * D
             w_ptr = QW
-            out = Q + t * stride_qt + h * stride_qh
         else:
             base = QKV + t * stride_t + HQ * 2 * D + (h - HQ) * D
             w_ptr = KW
-            out = KC + page * stride_kc + (h - HQ) * stride_kh
         x = tl.load(base + cols).to(tl.float32)
         w = tl.load(w_ptr + cols).to(tl.float32)
         rstd = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
         y = (x * rstd * (1.0 + w)).to(tl.bfloat16).to(tl.float32)
         yb = y.to(tl.bfloat16)
-        if FP8 and h >= HQ:
-            tl.store(out + cols, yb.to(tl.float8e4nv, fp_downcast_rounding="rtne"), mask=cols >= R)
-        else:
-            tl.store(out + cols, yb, mask=cols >= R)
         lane = tl.arange(0, HALF)
         pos = tl.load(Pos + t)
         cos = tl.load(CosSin + pos * R + lane).to(tl.float32)
@@ -997,12 +1020,21 @@ def _qkv_epilogue_kernel(QKV, CosSin, Pos, QW, KW, Q, KC, VC, Pages, stride_t, s
         o1 = y1 * cos - y2 * sin
         o2 = y2 * cos + y1 * sin
         b1, b2 = o1.to(tl.bfloat16), o2.to(tl.bfloat16)
-        if FP8 and h >= HQ:
-            tl.store(out + lane, b1.to(tl.float8e4nv, fp_downcast_rounding="rtne"))
-            tl.store(out + HALF + lane, b2.to(tl.float8e4nv, fp_downcast_rounding="rtne"))
+        if h < HQ:
+            q_out = Q + t * stride_qt + h * stride_qh
+            tl.store(q_out + cols, yb, mask=cols >= R)
+            tl.store(q_out + lane, b1)
+            tl.store(q_out + HALF + lane, b2)
         else:
-            tl.store(out + lane, b1)
-            tl.store(out + HALF + lane, b2)
+            k_out = KC + page * stride_kc + (h - HQ) * stride_kh
+            if FP8:
+                tl.store(k_out + cols, _kv_fp8(yb), mask=cols >= R)
+                tl.store(k_out + lane, _kv_fp8(b1))
+                tl.store(k_out + HALF + lane, _kv_fp8(b2))
+            else:
+                tl.store(k_out + cols, yb, mask=cols >= R)
+                tl.store(k_out + lane, b1)
+                tl.store(k_out + HALF + lane, b2)
 
 
 def qkv_epilogue(qkv: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
