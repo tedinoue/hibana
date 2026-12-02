@@ -35,6 +35,10 @@ class FakeAdapter:
         self.log.append(("mixer", p, layer, h.flatten()[0].item(), s_prev.flatten()[0].item()))
         return h + 1000
 
+    def loop_cd(self, s_final, s_ref, omega=None):
+        self.log.append(("loop_cd", omega, s_final.flatten()[0].item(), s_ref.flatten()[0].item()))
+        return s_final + 50000
+
 
 def model(passes, log):
     m = fm.FlashNext.__new__(fm.FlashNext)
@@ -150,3 +154,22 @@ def test_looped_forward_refuses_per_layer_capture(monkeypatch):
     ctx = NS(mode="decode", media_rows=None, positions=torch.zeros(2, dtype=torch.long), feature_request=NS(layers=set()))
     with pytest.raises(NotImplementedError):
         m.forward(torch.tensor([1, 2]), ctx, capture=True)
+
+
+def test_loop_cd_runs_before_coda_and_breaks_fusion(monkeypatch):
+    for ref_mode in ("prev", "first"):
+        log = []
+        m = model(3, log)
+        m.loop_cd_omega = 0.15
+        m.loop_adapter.loop_cd_ref = ref_mode
+        ctx = NS(feature_request=NS(layers=set()))
+        monkeypatch.setattr(fm, "fk", NS(stream_mean=lambda hyper, hc, h: ("mean", hyper.item())))
+        m._looped_forward(torch.zeros(1), None, ctx, {})
+        # Last extra visit (vid 79, pass 2 L31) must NOT fuse into Coda L32, and Coda L32 must see normed=None
+        last_extra = [e for e in log if e[0] == "layer" and e[2] == 79][0]
+        l32 = [e for e in log if e[0] == "layer" and e[1] == 32][0]
+        cd = [e for e in log if e[0] == "loop_cd"]
+        assert last_extra[4] is None and l32[3] is None
+        assert len(cd) == 1 and cd[0][1] == 0.15
+        expected_ref = 32.0 if ref_mode == "first" else (1601.0 + 16 * 1001)
+        assert cd[0][3] == expected_ref

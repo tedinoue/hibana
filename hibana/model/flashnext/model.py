@@ -273,6 +273,8 @@ class FlashNext:
         if (a.num_passes, a.core_start, a.core_end, a.hc, a.hidden) != (passes, start, end, target.hc_count, target.hidden_size):
             raise ValueError(f"the adapter is folded for {a.num_passes} passes over layers {a.core_start}..{a.core_end}; "
                              f"the target loops {passes} passes over {start}..{end}")
+        cfg_omega = current().loop_cd_omega
+        self.loop_cd_omega = cfg_omega if cfg_omega != 0.0 else a.loop_cd_omega
         # LoRAs: an extra core visit takes `pass.{p}.layers.{L}`, the coda layers (only in a looped run) `coda.layers.{L}`; pass 0 has none.
         # The visit views own their mixer and moe objects, so attaching never touches pass 0; the coda layers are the checkpoint's own objects.
         for st in self.plan:
@@ -287,11 +289,12 @@ class FlashNext:
 
     def _looped_forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, out: dict) -> torch.Tensor:
         """The looped token: pass 0 as the checkpoint runs it, then for each extra pass the workspace entry and layers start..end-1 on
-        their own cache ids with the cross-pass mixer before each, then the coda. Any adapter edit changes the stream, so the
-        norm the previous layer fused for the next one (`normed`) is dropped and the next layer is not fused into."""
+        their own cache ids with the cross-pass mixer before each, then optional LoopCD-Hidden, then the coda. Any adapter edit changes
+        the stream, so the norm the previous layer fused for the next one (`normed`) is dropped and the next layer is not fused into."""
         start, end, passes = self.target.loop
         steps, adapter = self.plan, self.loop_adapter
-        normed = anchor = s_prev = None
+        cd_omega = getattr(self, "loop_cd_omega", 0.0)
+        normed = anchor = s_prev = s_0 = None
         for k, st in enumerate(steps):
             if st.kind == "entry":
                 hyper, normed = adapter.entry(st.p, anchor, s_prev), None
@@ -300,11 +303,17 @@ class FlashNext:
             if st.mix:
                 hyper, normed = adapter.mixer(st.p, st.index, hyper, s_prev), None
             nxt = steps[k + 1] if k + 1 < len(steps) else None
-            then = None if nxt is None or nxt.kind == "entry" or nxt.mix else self.visit_layers[nxt.vid]
+            edit_after = cd_omega != 0.0 and st.index == end - 1 and st.p == passes - 1
+            then = None if edit_after or nxt is None or nxt.kind == "entry" or nxt.mix else self.visit_layers[nxt.vid]
             hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then)
             if st.index == start - 1 and st.p == 0:
                 anchor = hyper
             if st.index == end - 1:
+                if st.p == 0:
+                    s_0 = hyper
+                if edit_after:
+                    s_ref = s_0 if getattr(adapter, "loop_cd_ref", "prev") == "first" else s_prev
+                    hyper, normed = adapter.loop_cd(hyper, s_ref, omega=cd_omega), None
                 s_prev = hyper
             if layer.index in ctx.feature_request.layers and (st.p == passes - 1 or not start <= st.index < end):
                 out.setdefault("features", {})[layer.index] = fk.stream_mean(hyper, self.target.hc_count, self.target.hidden_size)

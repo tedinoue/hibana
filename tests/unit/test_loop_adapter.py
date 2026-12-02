@@ -141,3 +141,22 @@ def test_norm_helper_shapes():
     x = torch.randn(3, HC * H)
     out = rms_norm_mult(streams(x, HC, H), torch.ones(HC, H))
     assert out.shape == (3, HC, H) and torch.allclose(out.pow(2).mean(-1), torch.ones(3, HC), atol=1e-3)
+
+
+@pytest.mark.parametrize("rms_mode", ["global", "per_stream"])
+def test_loop_cd_matches_the_authors_numpy(rms_mode):
+    w = weights()
+    meta = dict(META, loop_cd_omega=0.15, loop_cd_rms_mode=rms_mode)
+    s_final, s_ref, _ = acts(7)
+    ref_ad = reference(w)
+    ref_ad.loop_cd_omega = 0.15
+    ref_ad.loop_cd_rms_mode = rms_mode
+    ref = ref_ad.apply_loop_cd(s_final, s_ref)
+    ad = LoopAdapter({k: torch.from_numpy(v) for k, v in w.items()}, meta)
+    got = ad.loop_cd(torch.from_numpy(s_final), torch.from_numpy(s_ref)).numpy()
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+    # omega=0 is the exact identity; BF16 dtype is preserved
+    s_bf = torch.from_numpy(s_final).to(torch.bfloat16)
+    r_bf = torch.from_numpy(s_ref).to(torch.bfloat16)
+    assert ad.loop_cd(s_bf, r_bf, omega=0.0) is s_bf
+    assert ad.loop_cd(s_bf, r_bf, omega=0.15).dtype == torch.bfloat16

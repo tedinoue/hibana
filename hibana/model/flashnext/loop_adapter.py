@@ -40,8 +40,13 @@ class LoopAdapter:
             raise ValueError("only the core_exit mixer source is implemented")
         if meta.get("s_hat_mode", "mul_ref_rms") != "mul_ref_rms":
             raise ValueError("only s_hat_mode mul_ref_rms is implemented")
-        if float(meta.get("loop_cd_omega", 0.0)) != 0.0:
-            raise ValueError("LoopCD (omega > 0) is not implemented")
+        self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
+        self.loop_cd_ref = str(meta.get("loop_cd_ref", "prev"))
+        self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
+        if self.loop_cd_ref not in ("prev", "first"):
+            raise ValueError(f"unsupported loop_cd_ref: {self.loop_cd_ref!r}")
+        if self.loop_cd_rms_mode not in ("global", "per_stream"):
+            raise ValueError(f"unsupported loop_cd_rms_mode: {self.loop_cd_rms_mode!r}")
         self.w = {k: v.to(device) for k, v in weights.items()}
         self.device = torch.device(device)
         # Pre-fold `1 + w` norm multipliers on device once at load so graph capture never allocates or mutates `_mult`.
@@ -92,6 +97,24 @@ class LoopAdapter:
 
     def has_prefix(self, prefix: str) -> bool:
         return any(k.startswith(prefix + ".") for k in self.w)
+
+    def loop_cd(self, s_final: torch.Tensor, s_ref: torch.Tensor, omega: float | None = None) -> torch.Tensor:
+        """Optional inference-time LoopCD-Hidden right before Coda L32: RMS-matched extrapolation in FP32, cast back to stream dtype."""
+        w = self.loop_cd_omega if omega is None else float(omega)
+        if w == 0.0 or self.num_passes < 2:
+            return s_final
+        mf, rf = s_final.float(), s_ref.float()
+        if self.loop_cd_rms_mode == "global":
+            ext = mf + w * (mf - rf)
+            s_rms = torch.sqrt(ext.pow(2).mean(-1, keepdim=True) + EPS)
+            r_rms = torch.sqrt(mf.pow(2).mean(-1, keepdim=True) + EPS)
+            return (ext * (r_rms / s_rms)).to(s_final.dtype)
+        mf4 = streams(mf, self.hc, self.hidden)
+        rf4 = streams(rf, self.hc, self.hidden)
+        ext4 = mf4 + w * (mf4 - rf4)
+        s_rms = torch.sqrt(ext4.pow(2).mean(-1, keepdim=True) + EPS)
+        r_rms = torch.sqrt(mf4.pow(2).mean(-1, keepdim=True) + EPS)
+        return (ext4 * (r_rms / s_rms)).flatten(-2).to(s_final.dtype)
 
     def lora(self, key_prefix: str, x: torch.Tensor) -> torch.Tensor | None:
         """(x @ a_t) @ b_eff_t for `pass.{p}.layers.{L}.{sub}` (core, p >= 1) or `coda.layers.{L}.{sub}`; None when absent."""
