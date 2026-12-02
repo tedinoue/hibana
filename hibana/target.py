@@ -112,10 +112,17 @@ class Target:
     # How the chat API frames a conversation: "qwen" (<think> and <tool_call> text tags) or "inkling" (message and
     # content tokens; api/parsers/inkling.py).
     chat_format: str = "qwen"
+    # A looped trunk (trial; cal/specs/HIBANA_LOOPED_SPEC.md): layers [start, end) are visited `passes` times a token.
+    # Every visit after the first is a virtual layer of its own (id num_layers + n) in the recurrent-state and KV pools,
+    # as the Inkling target does; the weights stay the checkpoint's. (0, 0, 1) is no loop.
+    loop: tuple[int, int, int] = (0, 0, 1)
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
             raise ValueError("layer_types must name every layer as full_attention, linear_attention or moe")
+        start, end, passes = self.loop
+        if passes < 1 or not 0 <= start <= end <= self.num_layers or (passes > 1 and start == end):
+            raise ValueError(f"loop {self.loop} is not (start, end, passes) inside the {self.num_layers} layers with passes >= 1")
 
     def shard(self, size: int) -> Target:
         """One tensor-parallel rank's share of `size`: attention and linear-attention heads and the MLP widths
@@ -129,12 +136,19 @@ class Target:
 
     # ---- derived geometry ----
     @property
+    def visit_types(self) -> tuple[str, ...]:
+        """The layer types of every cache-bearing visit: the checkpoint's layers, then the looped layers' extra visits
+        (pass 1's layers start..end-1, then pass 2's, ...) as virtual layers numbered from `num_layers`."""
+        start, end, passes = self.loop
+        return self.layer_types + self.layer_types[start:end] * (passes - 1)
+
+    @property
     def attention_layer_ids(self) -> list[int]:
-        return [i for i, t in enumerate(self.layer_types) if t == "full_attention"]
+        return [i for i, t in enumerate(self.visit_types) if t == "full_attention"]
 
     @property
     def gdn_layer_ids(self) -> list[int]:
-        return [i for i, t in enumerate(self.layer_types) if t == "linear_attention"]
+        return [i for i, t in enumerate(self.visit_types) if t == "linear_attention"]
 
     @property
     def context_length(self) -> int:
