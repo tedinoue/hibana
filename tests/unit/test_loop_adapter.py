@@ -1,8 +1,11 @@
-"""The looped Flash-Next adapter math against the adapter authors' own numpy implementation (mlx_sidecar.py, loaded by path from the
-downloaded bundle; skipped when it is absent) on small random weights, plus checks that each way of getting it wrong is detected. CPU only."""
+"""The looped Flash-Next adapter math against the adapter authors' own numpy implementation (`reference/mlx_sidecar_frozen.py`, a
+vendored copy of their mlx_sidecar.py whose sha256 this test pins; no downloaded file is executed) on small random weights, plus
+checks that each way of getting it wrong is detected. The modeling file (`vllm_looped_qwen4_exp/layers.py:59-175`) was compared
+by hand to the sidecar at 12-02: same entry and mixer structure, eps 1e-6, s_hat from the anchor's RMS; the sidecar's `gs_tanh` is
+the entry's tanh(g_state) already applied (layers.py:108), and `default_t2` is folded for T=2 only (pass slot 1). CPU only."""
 
+import hashlib
 import importlib.util
-import os
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +14,8 @@ import torch
 
 from hibana.model.flashnext.loop_adapter import LoopAdapter, rms_norm_mult, streams
 
-SIDECAR = Path(os.environ.get("HIBANA_LOOP_SIDECAR", Path.home() / "work/looped-flashnext/adapter/mlx_sidecar.py"))
+SIDECAR = Path(__file__).parent / "reference" / "mlx_sidecar_frozen.py"
+SIDECAR_BODY_SHA256 = "5c5d9bc1411392c20ddb2bd99ea75779df57bf81d748fa6c06d9cea935d15228"  # the original file; the copy adds 3 comment lines
 HC, H, R, T = 4, 8, 3, 3
 LAYERS = (16, 17, 18)
 META = {"num_passes": T, "core_start": 16, "core_end": 19, "hc_count": HC, "hidden_size": H, "mixer_layers": list(LAYERS),
@@ -40,8 +44,8 @@ def weights(seed=0):
 
 
 def reference(w):
-    if not SIDECAR.is_file():
-        pytest.skip(f"no sidecar at {SIDECAR}")
+    body = SIDECAR.read_bytes().split(b"\n", 3)[3]
+    assert hashlib.sha256(body).hexdigest() == SIDECAR_BODY_SHA256, "the frozen reference was edited"
     spec = importlib.util.spec_from_file_location("mlx_sidecar_ref", SIDECAR)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
