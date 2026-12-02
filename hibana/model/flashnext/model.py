@@ -258,8 +258,9 @@ class FlashNext:
 
     def _build_loop(self, target: Target) -> None:
         """The looped trial (cal/specs/HIBANA_LOOPED_SPEC.md): the visit schedule, a layer view for every extra visit, the adapter."""
-        raise NotImplementedError("the adapter's LoRAs are not hooked into the visits yet (spec chunk C2c-2): a looped run would skip them")
-        from hibana.model.flashnext.loop_adapter import LoopAdapter
+        from hibana.model.flashnext.loop_adapter import LayerLora, LoopAdapter
+        if get_tp_info().size != 1:
+            raise ValueError("the looped trial's adapter is the single-rank geometry: tensor parallelism is not supported")
         from hibana.model.flashnext.loop_plan import visit_plan, visit_view
         start, end, passes = target.loop
         self.plan = visit_plan(len(self.layers), target.loop)
@@ -272,6 +273,17 @@ class FlashNext:
         if (a.num_passes, a.core_start, a.core_end, a.hc, a.hidden) != (passes, start, end, target.hc_count, target.hidden_size):
             raise ValueError(f"the adapter is folded for {a.num_passes} passes over layers {a.core_start}..{a.core_end}; "
                              f"the target loops {passes} passes over {start}..{end}")
+        # LoRAs: an extra core visit takes `pass.{p}.layers.{L}`, the coda layers (only in a looped run) `coda.layers.{L}`; pass 0 has none.
+        # The visit views own their mixer and moe objects, so attaching never touches pass 0; the coda layers are the checkpoint's own objects.
+        for st in self.plan:
+            if st.kind != "layer":
+                continue
+            prefix = f"pass.{st.p}.layers.{st.index}" if st.p > 0 else f"coda.layers.{st.index}"
+            if st.p == 0 and not a.has_prefix(prefix):
+                continue
+            layer = self.visit_layers[st.vid]
+            lora = LayerLora(a, prefix)
+            layer.mixer.lora = layer.moe.lora = lora
 
     def _looped_forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, out: dict) -> torch.Tensor:
         """The looped token: pass 0 as the checkpoint runs it, then for each extra pass the workspace entry and layers start..end-1 on

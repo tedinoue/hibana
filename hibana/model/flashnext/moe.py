@@ -67,6 +67,7 @@ def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=Non
 
 
 class MoeLayer:
+    lora = None  # a `loop_adapter.LayerLora` on a looped visit (trial); None everywhere else, which leaves every path as it was
     def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None):
         """`w3`: this layer's 3-bit experts (kernels/w3_moe.W3Experts, from the W3 checkpoint); the NVFP4 experts are
         then not read at all."""
@@ -122,6 +123,8 @@ class MoeLayer:
 
     def route(self, x: torch.Tensor, ctx) -> tuple[torch.Tensor, torch.Tensor]:
         logits = x @ self.router.T
+        if self.lora is not None:
+            logits = self.lora.add("mlp.gate.lora_proj", x, logits)
         if self.keep and ctx.mode in ("decode", "verify"):
             if not self.budget:
                 from hibana.kernels.flashnext_fused import route_topk
@@ -184,6 +187,15 @@ class MoeLayer:
         forks from and joins the current one, so the bits are unchanged). HIBANA_MOE_OVERLAP=0 keeps upstream's order under
         the arithmetic group too (an A/B switch for bit-identity on the GPU)."""
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL
+        if self.lora is not None:  # eager, on the current stream: the LoRAs sit between the fused projections and the SiLU-mul
+            from hibana.kernels.flashnext_fused import silu_mul
+            lora = self.lora
+
+            def finish_lora():
+                gu = lora.add_fused(("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"), x, self.shared_gate_up(x))
+                act = silu_mul(gu)
+                return lora.add("mlp.shared_expert.down_proj", act, self.shared_down(act))
+            return finish_lora
         if not (fork.arith() and x.is_cuda and current().moe_overlap):
             return lambda: self.shared_down(self.shared_gate_up(x), act=ACT_SILU_MUL)
         cur = torch.cuda.current_stream(x.device)

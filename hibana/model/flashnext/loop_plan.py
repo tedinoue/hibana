@@ -34,6 +34,7 @@ def visit_view(layer, vid: int):
     visit's own state."""
     import copy
     view = copy.copy(layer)
+    view.moe = copy.copy(layer.moe)  # its own `lora`; the experts and router tensors stay shared
     view.mixer = mixer = copy.copy(layer.mixer)
     mixer.layer_id = vid
     indexer = getattr(mixer, "indexer", None)

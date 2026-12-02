@@ -31,6 +31,8 @@ def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
         QSA_GUIDE[rows, steps] = selected
 
 class FlashNextAttention(Attention):
+    lora = None  # a `loop_adapter.LayerLora` on a looped visit (trial); None everywhere else, which leaves every path as it was
+
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, rope, ragged: ops.RaggedAttention, target, precision: str,
                  sharded: bool = True):  # noqa: D107
         self.layer_id = layer_id
@@ -130,9 +132,15 @@ class FlashNextAttention(Attention):
         return None
 
     def _qkv(self, x: torch.Tensor, positions: torch.Tensor, x_q: torch.Tensor | None = None):
-        return self._split_qkv(self.qkv(x), positions)
+        y = self.qkv(x)
+        if self.lora is not None:
+            y = self.lora.add_fused(("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"), x, y)
+        return self._split_qkv(y, positions)
 
     def _finish(self, attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         from hibana.kernels.flashnext_fused import sigmoid_gate
         t = attn.shape[0]
-        return self.o(sigmoid_gate(attn.view(t, self.num_heads, self.head_dim), gate))
+        gated = sigmoid_gate(attn.view(t, self.num_heads, self.head_dim), gate)
+        if self.lora is not None:
+            return self.lora.add("self_attn.o_proj", gated.reshape(t, -1), self.o(gated))
+        return self.o(gated)

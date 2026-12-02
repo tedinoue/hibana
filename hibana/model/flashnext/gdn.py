@@ -16,6 +16,7 @@ from hibana.weights.sharding import ROW_PARALLEL, ColumnParallel
 
 class FlashNextGdn(GatedDeltaNet):
     cuda_verify = False  # the vendored Triton verify recurrence and replay
+    lora = None  # a `loop_adapter.LayerLora` on a looped visit (trial); None everywhere else, which leaves every path as it was
 
     def __init__(self, w, prefix: str, layer_id: int, device: torch.device, target, precision: str):  # noqa: D107
         self.layer_id = layer_id
@@ -65,7 +66,17 @@ class FlashNextGdn(GatedDeltaNet):
             mixed_qkv = self.in_qkv(x)
             z = self.in_z(x)
         b, a = self._project_ba(x)
+        if self.lora is not None:
+            mixed_qkv, z = self.lora.add("linear_attn.in_proj_qkv", x, mixed_qkv), self.lora.add("linear_attn.in_proj_z", x, z)
+            b, a = self.lora.add("linear_attn.in_proj_b", x, b), self.lora.add("linear_attn.in_proj_a", x, a)
         return mixed_qkv, z, b, a
+
+    def forward(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
+        if self.lora is not None and ctx.mode != "prefill":
+            # decode and verify fuse the gated norm and the out projection's input quantization into one window-kernel epilogue and
+            # overlap the projections on a side stream: the LoRA hooks exist for the eager prefill path only (spec chunk C2c-2b)
+            raise NotImplementedError(f"looped-trial LoRA on a GDN layer is implemented for prefill only, not {ctx.mode}")
+        return super().forward(x, ctx, x_q)
 
     _side: dict = {}  # arithmetic group (HIBANA_FORK=on, fast/throughput): one side stream per device for verify's z, b and a projections
 
@@ -121,4 +132,6 @@ class FlashNextGdn(GatedDeltaNet):
             x=core.reshape(t, self.value_dim), weight=self.norm_weight, z=z.reshape(t, self.value_dim),
             eps=self.eps, group_size=self.head_v_dim, activation=self.gate_activation,
         )
+        if self.lora is not None:
+            return self.lora.add("linear_attn.out_proj", core, self.out(core))
         return self.out(core)

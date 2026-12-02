@@ -15,6 +15,7 @@ class FakeLayer:
     def __init__(self, index, log):
         self.index, self.log = index, log
         self.mixer = NS(layer_id=index)
+        self.moe = NS(lora=None)
         self.ple = None
 
     def forward(self, hyper, input_ids, ctx, eos, normed=None, then=None):

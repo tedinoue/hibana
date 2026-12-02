@@ -60,13 +60,15 @@ def test_visit_view_shares_weights_but_not_ids():
     from hibana.model.flashnext.loop_plan import visit_view
     weight = object()
     gdn = NS(layer_id=17, w=weight)
-    layer = NS(index=17, mixer=gdn, moe=object(), attn_hc=object())
+    experts = object()
+    layer = NS(index=17, mixer=gdn, moe=NS(experts=experts), attn_hc=object())
     view = visit_view(layer, 49)
     assert view is not layer and view.mixer is not gdn
     assert (view.mixer.layer_id, layer.mixer.layer_id) == (49, 17)  # the original is untouched
-    assert view.mixer.w is weight and view.moe is layer.moe and view.attn_hc is layer.attn_hc and view.index == 17
+    assert view.mixer.w is weight and view.attn_hc is layer.attn_hc and view.index == 17
+    assert view.moe is not layer.moe and view.moe.experts is experts  # its own moe object (it carries a `lora`), the same weights
     indexer = NS(name="qsa.19", qk=object())
     attn = NS(layer_id=19, indexer=indexer)
-    view = visit_view(NS(index=19, mixer=attn), 51)
+    view = visit_view(NS(index=19, mixer=attn, moe=NS()), 51)
     assert view.mixer.indexer is not indexer and view.mixer.indexer.name == "qsa.51" and indexer.name == "qsa.19"
     assert view.mixer.indexer.qk is indexer.qk and view.mixer.layer_id == 51

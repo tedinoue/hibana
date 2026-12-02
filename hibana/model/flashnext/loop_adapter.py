@@ -85,9 +85,44 @@ class LoopAdapter:
         gamma = self.w[f"pass.{p}.mixer.{layer}.gamma"].float()
         return (opd * streams(h.float(), self.hc, self.hidden) + gamma * delta).flatten(-2).to(h.dtype)
 
+    def has_prefix(self, prefix: str) -> bool:
+        return any(k.startswith(prefix + ".") for k in self.w)
+
     def lora(self, key_prefix: str, x: torch.Tensor) -> torch.Tensor | None:
         """(x @ a_t) @ b_eff_t for `pass.{p}.layers.{L}.{sub}` (core, p >= 1) or `coda.layers.{L}.{sub}`; None when absent."""
         a_t, b_t = self.w.get(f"{key_prefix}.a_t"), self.w.get(f"{key_prefix}.b_eff_t")
         if a_t is None or b_t is None:
             return None
         return ((x.to(a_t.dtype) @ a_t) @ b_t).to(x.dtype)
+
+
+class LayerLora:
+    """The LoRA deltas of one visit's layer: keys `{prefix}.{sub}.{a_t,b_eff_t}` with prefix `pass.{p}.layers.{L}` (an extra core visit)
+    or `coda.layers.{L}`. Each hook adds `(x @ a_t) @ b_eff_t` to the output of the wrapped projection, x being that projection's own input;
+    `None` from `delta` means the sidecar has no LoRA there."""
+
+    def __init__(self, adapter: LoopAdapter, prefix: str):
+        self.adapter, self.prefix = adapter, prefix
+
+    def delta(self, sub: str, x: torch.Tensor) -> torch.Tensor | None:
+        return self.adapter.lora(f"{self.prefix}.{sub}", x)
+
+    def add(self, sub: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        d = self.delta(sub, x)
+        return y if d is None else y + d
+
+    def add_fused(self, subs: tuple[str, ...], x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """y is the output of a projection that fuses the parts `subs` in order ([q | k | v], [gate | up]): each part's delta goes onto its slice.
+        A part without a LoRA would make the later offsets unknowable, so all of them must be present."""
+        deltas = [self.delta(s, x) for s in subs]
+        if any(d is None for d in deltas):
+            if all(d is None for d in deltas):
+                return y
+            raise KeyError(f"{self.prefix}: LoRA present for only some of {subs}")
+        y, off = y.clone(), 0
+        for d in deltas:
+            y[..., off:off + d.shape[-1]] += d
+            off += d.shape[-1]
+        if off != y.shape[-1]:
+            raise ValueError(f"{self.prefix}: LoRA slices cover {off} of {y.shape[-1]} output columns of {subs}")
+        return y
