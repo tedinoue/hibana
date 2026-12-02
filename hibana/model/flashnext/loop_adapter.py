@@ -1,0 +1,93 @@
+"""The looped Flash-Next adapter's math (trial; cal/specs/HIBANA_LOOPED_SPEC.md): the workspace entry, the cross-pass mixers
+and the LoRA deltas of `sliderforthewin/Looped-Qwen3.8-Flash-Next`, as pure torch functions on the [..., hc * H] hyper stream.
+
+The numbers follow `mlx/default_t2/loop_adapter_mlx.safetensors` (the sidecar's `apply_workspace_entry`, `apply_mixer`,
+`lora_delta`): FP32 arithmetic, one RMS norm per stream with a multiplier, results cast back to the stream's dtype.
+The sidecar stores every norm weight zero-centred, so the multiplier is `1 + w` (the full checkpoint stores `w` raw: from
+it pass `w` itself, never `1 + w`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+
+EPS = 1e-6
+
+
+def streams(x: torch.Tensor, hc: int, hidden: int) -> torch.Tensor:
+    """[..., hc * hidden] -> [..., hc, hidden] (stream-major, as `FlashNext.forward` builds `hyper`)."""
+    return x.reshape(*x.shape[:-1], hc, hidden)
+
+
+def rms_norm_mult(x4: torch.Tensor, mult: torch.Tensor, eps: float = EPS) -> torch.Tensor:
+    """FP32 per-stream RMS norm: x * rsqrt(mean(x^2) + eps) * mult, `mult` [hc, hidden]."""
+    xf = x4.float()
+    return xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * mult
+
+
+class LoopAdapter:
+    """The adapter's tensors (a sidecar-format weights dict) on one device; `mult` tensors are `1 + w`, computed once."""
+
+    def __init__(self, weights: dict[str, torch.Tensor], meta: dict, device: torch.device | str = "cpu"):
+        self.meta = meta
+        self.num_passes = int(meta["num_passes"])
+        self.core_start, self.core_end = int(meta.get("core_start", 16)), int(meta.get("core_end", 32))
+        self.hc, self.hidden = int(meta.get("hc_count", 4)), int(meta.get("hidden_size", 2560))
+        self.mixer_layers = {int(i) for i in meta.get("mixer_layers", ())}
+        if meta.get("mixer_source", "core_exit") != "core_exit":
+            raise ValueError("only the core_exit mixer source is implemented")
+        if meta.get("s_hat_mode", "mul_ref_rms") != "mul_ref_rms":
+            raise ValueError("only s_hat_mode mul_ref_rms is implemented")
+        if float(meta.get("loop_cd_omega", 0.0)) != 0.0:
+            raise ValueError("LoopCD (omega > 0) is not implemented")
+        self.w = {k: v.to(device) for k, v in weights.items()}
+        self.device = torch.device(device)
+        self._mult: dict[str, torch.Tensor] = {}
+
+    @classmethod
+    def from_sidecar(cls, directory: str | Path, device: torch.device | str = "cpu") -> LoopAdapter:
+        from safetensors.torch import load_file
+        d = Path(directory)
+        return cls(load_file(str(d / "loop_adapter_mlx.safetensors")), json.loads((d / "loop_adapter_mlx.json").read_text()), device)
+
+    def mult(self, key: str) -> torch.Tensor:
+        """`1 + w` of a zero-centred norm weight, FP32 [hc, hidden], cached."""
+        m = self._mult.get(key)
+        if m is None:
+            m = self._mult[key] = 1.0 + self.w[key].float().reshape(self.hc, self.hidden)
+        return m
+
+    def entry(self, p: int, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        """The hyper stream entering extra pass p (1..T-1): anchor = the stream after layer 15, s_prev = the previous pass's output."""
+        af, sf = (streams(t.float(), self.hc, self.hidden) for t in (anchor, s_prev))
+        ns = rms_norm_mult(sf, self.mult("workspace_entry.norm_s.weight"))
+        na = rms_norm_mult(af, self.mult("workspace_entry.norm_a.weight"))
+        s_hat = ns * torch.sqrt(af.pow(2).mean(-1, keepdim=True) + EPS)
+        a_t, b_t = self.w["workspace_entry.entry_a_t"], self.w["workspace_entry.entry_b_t"]
+        cat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1).to(a_t.dtype)
+        delta = streams(((cat @ a_t) @ b_t).float(), self.hc, self.hidden)
+        gs, gm = (self.w[f"pass.{p}.workspace_entry.{n}"].float() for n in ("gs_tanh", "gm"))
+        return (af + gs * (s_hat - af) + gm * delta).flatten(-2).to(anchor.dtype)
+
+    def has_mixer(self, layer: int) -> bool:
+        return layer in self.mixer_layers
+
+    def mixer(self, p: int, layer: int, h: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        """The stream before `layer` (16..31) on extra pass p; the source is the previous pass's output, the same for every layer."""
+        if layer not in self.mixer_layers:
+            return h
+        u = rms_norm_mult(streams(s_prev.float(), self.hc, self.hidden), self.mult(f"mixer.{layer}.norm.weight")).flatten(-2)
+        a_t, b_t = self.w[f"mixer.{layer}.mix_a_t"], self.w[f"mixer.{layer}.mix_b_t"]
+        delta = streams(((u.to(a_t.dtype) @ a_t) @ b_t).float(), self.hc, self.hidden)
+        opd = self.w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"].float()
+        gamma = self.w[f"pass.{p}.mixer.{layer}.gamma"].float()
+        return (opd * streams(h.float(), self.hc, self.hidden) + gamma * delta).flatten(-2).to(h.dtype)
+
+    def lora(self, key_prefix: str, x: torch.Tensor) -> torch.Tensor | None:
+        """(x @ a_t) @ b_eff_t for `pass.{p}.layers.{L}.{sub}` (core, p >= 1) or `coda.layers.{L}.{sub}`; None when absent."""
+        a_t, b_t = self.w.get(f"{key_prefix}.a_t"), self.w.get(f"{key_prefix}.b_eff_t")
+        if a_t is None or b_t is None:
+            return None
+        return ((x.to(a_t.dtype) @ a_t) @ b_t).to(x.dtype)
