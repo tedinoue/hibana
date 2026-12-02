@@ -71,13 +71,6 @@ class FlashNextGdn(GatedDeltaNet):
             b, a = self.lora.add("linear_attn.in_proj_b", x, b), self.lora.add("linear_attn.in_proj_a", x, a)
         return mixed_qkv, z, b, a
 
-    def forward(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
-        if self.lora is not None and ctx.mode != "prefill":
-            # decode and verify fuse the gated norm and the out projection's input quantization into one window-kernel epilogue and
-            # overlap the projections on a side stream: the LoRA hooks exist for the eager prefill path only (spec chunk C2c-2b)
-            raise NotImplementedError(f"looped-trial LoRA on a GDN layer is implemented for prefill only, not {ctx.mode}")
-        return super().forward(x, ctx, x_q)
-
     _side: dict = {}  # arithmetic group (HIBANA_FORK=on, fast/throughput): one side stream per device for verify's z, b and a projections
 
     def verify(self, x: torch.Tensor, ctx, x_q: torch.Tensor | None = None) -> torch.Tensor:
@@ -88,7 +81,7 @@ class FlashNextGdn(GatedDeltaNet):
         (`w3._workspace`). The FP8 projections are left in order: their GEMM's workspace is one per device. Otherwise
         the parent's verify, as upstream. HIBANA_GDN_CONV_OVERLAP=0 turns the overlap off (an A/B switch)."""
         rows = x.reshape(-1, x.shape[-1]).shape[0]
-        if not (fork.arith() and x.is_cuda and current().gdn_conv_overlap and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows)):
+        if self.lora is not None or not (fork.arith() and x.is_cuda and current().gdn_conv_overlap and self.in_qkv._uses_w3(rows) and self.in_z._uses_w3(rows)):
             return super().verify(x, ctx, x_q)
         from hibana.kernels import w3
         cur = torch.cuda.current_stream(x.device)
@@ -115,9 +108,10 @@ class FlashNextGdn(GatedDeltaNet):
 
     def _window_norm(self, z):
         """The window kernel's epilogue: the gated RMS norm with this model's gate, then the input quantization of the out
-        projection's 3-bit copy when this call uses it (E4M3 per 32-group, `w3.quant_groups`), else BF16."""
+        projection's 3-bit copy when this call uses it (E4M3 per 32-group, `w3.quant_groups`), else BF16. LoRA layers keep
+        BF16 so `_window_out` can pass the gated-normed tensor to both `out` and `lora`."""
         z = z.reshape(-1, self.value_dim)
-        groups = self.out.scale is not None and self.out._uses_w3(z.shape[0])
+        groups = self.lora is None and self.out.scale is not None and self.out._uses_w3(z.shape[0])
         return (z, self.norm_weight, self.eps, "groups" if groups else None, self.gate_activation)
 
     def _window_out(self, out, z, t, *, verify=False):
@@ -125,6 +119,8 @@ class FlashNextGdn(GatedDeltaNet):
             from hibana.kernels import w3
             x_q, x_scale = out
             return w3.w3_linear(x_q, self.out.w3, x_scale)
+        if self.lora is not None:
+            return self.lora.add("linear_attn.out_proj", out, self.out(out))
         return self.out(out)
 
     def _finish(self, core: torch.Tensor, z: torch.Tensor, t: int, *, verify: bool = False) -> torch.Tensor:

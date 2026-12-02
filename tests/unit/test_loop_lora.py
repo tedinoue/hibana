@@ -124,16 +124,29 @@ def test_gdn_finish_adds_the_out_projection_delta(monkeypatch):
     torch.testing.assert_close(g._finish(core, z, 5), normed @ g.out.w.T, rtol=1e-5, atol=1e-5)
 
 
-def test_gdn_lora_layer_refuses_decode_and_verify_but_not_prefill(monkeypatch):
-    g = gdn(lora_weights(4, GDN_SPECS))
-    for mode in ("decode", "verify"):
-        with pytest.raises(NotImplementedError):
-            g.forward(rnd(2, H), NS(mode=mode))
+def test_gdn_lora_decode_verify_and_window_out(monkeypatch):
+    w = lora_weights(6, {**GDN_SPECS, "linear_attn.out_proj": (6, H)})
+    g = gdn(w)
+    g.out, g.norm_weight, g.eps, g.value_dim, g.head_v_dim, g.gate_activation = Lin(rnd(H, 6, seed=14)), None, 1e-6, 6, 3, "sigmoid"
+    g.out.scale = 1.0
+    g.out._uses_w3 = lambda rows: True
+    # LoRA forces BF16 epilogue from window_verify (no fused W3 groups) and adds out_proj LoRA in _window_out.
+    z = rnd(4, 6, seed=15)
+    assert g._window_norm(z)[3] is None
+    normed = rnd(4, 6, seed=16)
+    want = normed @ g.out.w.T + torch.from_numpy(ref_delta(w, "linear_attn.out_proj", normed))
+    torch.testing.assert_close(g._window_out(normed, z, 4, verify=True), want, rtol=1e-5, atol=1e-5)
+    # Without LoRA, fused W3 groups stay enabled and _window_out stays plain.
+    g.lora = None
+    assert g._window_norm(z)[3] == "groups"
+    torch.testing.assert_close(g._window_out(normed, z, 4, verify=True), normed @ g.out.w.T, rtol=1e-5, atol=1e-5)
+    # All three modes dispatch cleanly through GatedDeltaNet.forward with a LoRA attached.
     calls = []
     monkeypatch.setattr(fg.GatedDeltaNet, "forward", lambda self, x, ctx, x_q=None: calls.append(ctx.mode) or x)
-    g.forward(rnd(2, H), NS(mode="prefill"))
-    gdn(None).forward(rnd(2, H), NS(mode="decode"))  # a plain layer takes every mode as before
-    assert calls == ["prefill", "decode"]
+    g_l = gdn(w)
+    for mode in ("prefill", "decode", "verify"):
+        g_l.forward(rnd(2, H), NS(mode=mode))
+    assert calls == ["prefill", "decode", "verify"]
 
 
 # ---- attention

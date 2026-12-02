@@ -44,7 +44,12 @@ class LoopAdapter:
             raise ValueError("LoopCD (omega > 0) is not implemented")
         self.w = {k: v.to(device) for k, v in weights.items()}
         self.device = torch.device(device)
-        self._mult: dict[str, torch.Tensor] = {}
+        # Pre-fold `1 + w` norm multipliers on device once at load so graph capture never allocates or mutates `_mult`.
+        self._mult: dict[str, torch.Tensor] = {
+            k: 1.0 + v.float().reshape(self.hc, self.hidden)
+            for k, v in self.w.items()
+            if k.endswith(".weight") and v.numel() == self.hc * self.hidden
+        }
 
     @classmethod
     def from_sidecar(cls, directory: str | Path, device: torch.device | str = "cpu") -> LoopAdapter:
