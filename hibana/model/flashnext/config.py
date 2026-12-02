@@ -16,6 +16,7 @@ HIDDEN_SIZE = 2560
 NUM_LAYERS = 48
 # Three Gated DeltaNet layers then one sparse-attention layer, twelve times.
 LAYER_TYPES = tuple("full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(NUM_LAYERS))
+LOOP_CORE = (16, 32)  # the layers the looped trial repeats (`HIBANA_LOOP_PASSES`): the adapter's core
 NUM_ATTENTION_HEADS = 24
 NUM_KV_HEADS = 2
 HEAD_DIM = 256

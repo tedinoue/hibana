@@ -168,6 +168,8 @@ class EngineConfig:
     moe_overlap: bool = True                  # HIBANA_MOE_OVERLAP=0: the shared expert after the routed experts, as upstream (the fork's arithmetic group runs it on a side stream; an A/B switch for bit-identity)
     mtp_qsa_guide: bool = False               # HIBANA_MTP_QSA_GUIDE: guide long-context MTP draft attention with verify-time QSA page selection
     qsa_guide_layer: int = 43                 # HIBANA_QSA_GUIDE_LAYER: the full-attention layer whose verify selection guides the draft
+    loop_passes: int = 1                      # HIBANA_LOOP_PASSES: the looped Flash-Next trial (cal/specs/HIBANA_LOOPED_SPEC.md); 1 = the checkpoint as shipped
+    loop_adapter: str | None = None           # HIBANA_LOOP_ADAPTER: the MLX sidecar directory (mlx/default_t2); required when loop_passes > 1
     mtp_qsa_guide_local: int = 14336          # HIBANA_MTP_QSA_GUIDE_LOCAL: recent draft KV pages always kept with the guide
     mtp_qsa_guide_width: int = 2048           # HIBANA_MTP_QSA_GUIDE_WIDTH: selected distant pages copied per request
     mtp_qsa_guide_min_context: int = 65536    # HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT: minimum context before guided drafting activates
@@ -329,6 +331,8 @@ class EngineConfig:
             moe_overlap=e.get("HIBANA_MOE_OVERLAP", "1") != "0",
             mtp_qsa_guide=_flag(e, "HIBANA_MTP_QSA_GUIDE") and fork_groups(e)[0],  # the fork's draft-side group: inert with HIBANA_FORK=off
             qsa_guide_layer=_int(e, "HIBANA_QSA_GUIDE_LAYER", 43),
+            loop_passes=_positive(e, "HIBANA_LOOP_PASSES", 1),
+            loop_adapter=_str(e, "HIBANA_LOOP_ADAPTER"),
             mtp_qsa_guide_local=_positive(e, "HIBANA_MTP_QSA_GUIDE_LOCAL", 14336),
             mtp_qsa_guide_width=_positive(e, "HIBANA_MTP_QSA_GUIDE_WIDTH", 2048),
             mtp_qsa_guide_min_context=_positive(e, "HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT", 65536),

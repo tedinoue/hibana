@@ -10,6 +10,7 @@ matrix is FP8 at load (`HIBANA_FLASHNEXT_TRUNK=bf16` keeps the checkpoint's BF16
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from hibana.engine.context import ForwardContext, scratch_prefill_context
 from hibana.engine.contracts import ForwardResult
 from hibana.kernels import flashnext_fused as fk
 from hibana.kernels import ops
+from hibana.model.flashnext import config as flashnext_config
 from hibana.model.flashnext.attention import FlashNextAttention
 from hibana.model.flashnext.gdn import FlashNextGdn
 from hibana.model.flashnext.hyper import HyperConnection
@@ -93,6 +95,11 @@ class FlashNext:
         tp = get_tp_info()
         # This rank's share (`Target.shard`): every layer loads and computes its own heads and expert columns; the
         # MTP draft head is replicated and builds from the whole geometry.
+        passes = current().loop_passes
+        if passes > 1:
+            if current().ssd:
+                raise ValueError("HIBANA_LOOP_PASSES > 1 does not support the SSD tier (its layout is per target, not per loop)")
+            target = dataclasses.replace(target, loop=(*flashnext_config.LOOP_CORE, passes))
         self.full_target = target
         self._extras = None
         self.precision = precision or current().flashnext_trunk  # bf16 | fp8
@@ -151,6 +158,9 @@ class FlashNext:
             log(f"  experts: 3-bit from {current().w3_checkpoint} ({sum(layer.moe.expert_bytes for layer in self.layers) / 2**30:.1f} GiB)")
         self.mixer = HyperConnection.load(w, f"{PREFIX}.hyper_connection_mixer", target.hc_count, target.hidden_size, target.rms_norm_eps, self.device,
                                           combine=False)
+        self.loop_passes = target.loop[2]
+        if self.loop_passes > 1:
+            self._build_loop(target)
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
         self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
                                         ColumnParallel((div_even(target.vocab_size, tp.size),)))
@@ -168,7 +178,7 @@ class FlashNext:
 
     def register_pages(self, kv_pool) -> None:
         """Per-page rows beyond K/V in the executor's KV pool: the indexer's index keys."""
-        for layer in self.layers:
+        for layer in getattr(self, "visit_layers", self.layers):
             indexer = getattr(layer.mixer, "indexer", None)
             if indexer is not None:
                 indexer.register(kv_pool)
@@ -246,6 +256,48 @@ class FlashNext:
                 return layer.ple
         return None
 
+    def _build_loop(self, target: Target) -> None:
+        """The looped trial (cal/specs/HIBANA_LOOPED_SPEC.md): the visit schedule, a layer view for every extra visit, the adapter."""
+        raise NotImplementedError("the adapter's LoRAs are not hooked into the visits yet (spec chunk C2c-2): a looped run would skip them")
+        from hibana.model.flashnext.loop_adapter import LoopAdapter
+        from hibana.model.flashnext.loop_plan import visit_plan, visit_view
+        start, end, passes = target.loop
+        self.plan = visit_plan(len(self.layers), target.loop)
+        self.visit_layers = list(self.layers) + [visit_view(self.layers[s.index], s.vid) for s in self.plan if s.kind == "layer" and s.p > 0]
+        directory = current().loop_adapter
+        if not directory:
+            raise ValueError("HIBANA_LOOP_PASSES > 1 needs HIBANA_LOOP_ADAPTER (the MLX sidecar directory, e.g. mlx/default_t2)")
+        self.loop_adapter = LoopAdapter.from_sidecar(directory, self.device)
+        a = self.loop_adapter
+        if (a.num_passes, a.core_start, a.core_end, a.hc, a.hidden) != (passes, start, end, target.hc_count, target.hidden_size):
+            raise ValueError(f"the adapter is folded for {a.num_passes} passes over layers {a.core_start}..{a.core_end}; "
+                             f"the target loops {passes} passes over {start}..{end}")
+
+    def _looped_forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, out: dict) -> torch.Tensor:
+        """The looped token: pass 0 as the checkpoint runs it, then for each extra pass the workspace entry and layers start..end-1 on
+        their own cache ids with the cross-pass mixer before each, then the coda. Any adapter edit changes the stream, so the
+        norm the previous layer fused for the next one (`normed`) is dropped and the next layer is not fused into."""
+        start, end, passes = self.target.loop
+        steps, adapter = self.plan, self.loop_adapter
+        normed = anchor = s_prev = None
+        for k, st in enumerate(steps):
+            if st.kind == "entry":
+                hyper, normed = adapter.entry(st.p, anchor, s_prev), None
+                continue
+            layer = self.visit_layers[st.vid]
+            if st.mix:
+                hyper, normed = adapter.mixer(st.p, st.index, hyper, s_prev), None
+            nxt = steps[k + 1] if k + 1 < len(steps) else None
+            then = None if nxt is None or nxt.kind == "entry" or nxt.mix else self.visit_layers[nxt.vid]
+            hyper, normed = layer.forward(hyper, input_ids, ctx, self.eos, normed, then)
+            if st.index == start - 1 and st.p == 0:
+                anchor = hyper
+            if st.index == end - 1:
+                s_prev = hyper
+            if layer.index in ctx.feature_request.layers and (st.p == passes - 1 or not start <= st.index < end):
+                out.setdefault("features", {})[layer.index] = fk.stream_mean(hyper, self.target.hc_count, self.target.hidden_size)
+        return hyper
+
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor, ctx: ForwardContext, capture: bool = False) -> ForwardResult:
         if ctx.mode == "prefill":
@@ -259,6 +311,11 @@ class FlashNext:
         if capture:
             out["embed"] = x
             out["layers"] = []
+        if getattr(self, "loop_passes", 1) > 1:
+            if capture:
+                raise NotImplementedError("per-layer capture is not defined for the looped trial")
+            out["norm"] = self._looped_forward(hyper, input_ids, ctx, out)
+            return out
         normed = None
         for i, layer in enumerate(self.layers):
             then = self.layers[i + 1] if i + 1 < len(self.layers) else None
