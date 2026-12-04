@@ -1,14 +1,20 @@
-# Hibana for Qwen3.8 Flash Next on one DGX Spark: a speed fork
+# Hibana for Qwen3.8 Flash Next on one DGX Spark: speed fork & looped depth (`trial/looped-flashnext`)
 
-This is a fork of [Hibana](https://github.com/sharar-project/hibana) (upstream `main` at `dc188cf`) for
-`flashnext` on a single DGX Spark. It carries the community recipe's speed work into the engine itself, behind
-one switch, and checks every change with upstream's own quality gate.
+This branch builds on the single-Spark speed fork of [Hibana](https://github.com/sharar-project/hibana)
+(upstream `main` at `dc188cf`) to add **recurrent-depth (looped) execution** for `flashnext`, running core
+layers `L16..31` for `T` passes per token with pre-folded MLX sidecar adapters, optional LoopCD-Hidden
+extrapolation, and `v4` `delta_rms_match` support.
+
+With `HIBANA_LOOP_PASSES=1` (the default), the branch behaves identically to the speed fork (`fork/fast`):
 
 - **Fast profile (`--fast`, the default):** 197 tok/s for one request, against 145 on upstream Hibana, and
   about 2.3–2.6× the fastest of six other Spark engines on a public benchmark (below). Quality on that
   benchmark sits inside the spread of those six engines.
 - **Exact profile (`--exact`):** output distribution identical to upstream's exact. About 5% faster in English,
   slower in other languages (see [Non-English text](#non-english-text)).
+- **Looped Flash-Next (`HIBANA_LOOP_PASSES=2`):** executes `L16..31` twice per token (~73 tok/s at batch 1
+  in 3-bit `--fast` + FP32 SSM), lifting deep `<think>` reasoning by **+13.3 pp** (`98/120` vs `82/120`,
+  `p = 0.0025`) with **-25.7%** fewer thinking tokens on Jason Titus's 336-item benchmark.
 - **`HIBANA_FORK=off`:** upstream Hibana's behavior, for A/B comparison.
 
 > Measurements in this README were taken on one DGX Spark (GB10, 121 GB) with the pinned checkpoint
@@ -17,10 +23,18 @@ one switch, and checks every change with upstream's own quality gate.
 
 ## Credits
 
-Most of the speed comes from work by others, which this fork carries in:
+This branch stands on work from several authors across both the speed stack and recurrent-depth training:
 
+- **[Jason Titus](https://github.com/jasontitus/loopedqwen-next)** created the merged recurrent-depth
+  Flash-Next adapter ([`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)),
+  its pre-folded MLX sidecars (`default_t2`, `v3`), the `v4` Open-Channel `delta_rms_match` design, and the
+  336-item greedy scorecard used to evaluate looped Flash-Next below.
+- **[Alexey (`@superalesha`)](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)** developed the
+  GSPO RLVR recurrence scaffold (`v3`) and [Strata](https://github.com/alesha-pro/Strata) that Jason's
+  merged adapter builds on.
+- **LoopCD-Hidden** follows Apple's *Looped Contrastive Decoding* ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)).
 - **[Preston Logan](https://github.com/prestonlogan/Qwen3.8-Flash-Next-Single-DGX-Spark-Ultrafast)** made
-  the recipe this fork is built from. It contributes:
+  the speed recipe this fork is built from. It contributes:
   - patch 0004, the v1.1 speed stack (kernels, 3-bit GEMM geometry, warmup and the fused hyper-connection mix)
   - the distilled MTP draft head, with its 3-bit draft experts and 98,304-token draft vocabulary
   - patch 0005, target-guided long-context draft attention
@@ -34,15 +48,100 @@ Most of the speed comes from work by others, which this fork carries in:
 The recipe's patches are used under its MIT License; the notices are in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-This fork's own changes are:
-- the one switch and its two groups, so that `off` reproduces upstream
+This branch's own changes are:
+- Hibana-native looped Flash-Next execution (`hibana/model/flashnext/loop_plan.py` and `model.py`):
+  virtual per-pass KV and GDN SSM state across `L16..31`, pre-folded MLX sidecar loader (`v3` and `v4`
+  `delta_rms_match` schemas), CUDA-graph capture for looped decode/verify, and optional LoopCD-Hidden
+  (`HIBANA_LOOP_CD_OMEGA`, `HIBANA_LOOP_CD_REF`)
+- the `HIBANA_FORK` switch and its two groups, so that `off` reproduces upstream
 - depth inheritance for batch sizes the profile doesn't name (batch 6)
 - a strided expert grid and a side stream for the shared expert
 - the measurements below
 
-On upstream's head-to-head these kernel changes measure between neutral and +4%. The large gains are Preston's.
+On upstream's head-to-head the base fork's extra kernel changes measure between neutral and +4%. The large
+speed gains are Preston's, and the recurrent-depth reasoning gains are Jason's and Alexey's.
 
-## What runs where
+## Looped Flash-Next
+
+Looped Flash-Next runs the 48-layer model as **prelude (`L0..15`) -> core (`L16..31`) repeated `T` passes ->
+coda (`L32..47`)**, keeping independent KV-cache and GDN recurrent-state slots for every pass of `L16..31`,
+applying each pass's boundary norm/scale and pre-folded LoRA deltas, and optionally applying LoopCD-Hidden
+extrapolation before `L32`. All looped settings are documented in [docs/operations.md](docs/operations.md#settings).
+
+### Download the sidecar and run
+
+Download Jason's pre-folded `default_t2` MLX sidecar (~126 MB) from Hugging Face:
+
+```bash
+hf download sliderforthewin/Looped-Qwen3.8-Flash-Next \
+  --include "mlx/default_t2/*" \
+  --local-dir "$HIBANA_RESULTS/loop-adapters/Looped-Qwen3.8-Flash-Next"
+```
+
+Launch `flashnext` with `T = 2` on one DGX Spark (3-bit `--fast`, FP32 GDN recurrent state, SSD cache off):
+
+```bash
+HIBANA_LOOP_PASSES=2 \
+HIBANA_LOOP_ADAPTER="$HIBANA_RESULTS/loop-adapters/Looped-Qwen3.8-Flash-Next/mlx/default_t2" \
+HIBANA_SSM_STATE=fp32 \
+HIBANA_SSD=0 \
+HIBANA_LOOP_CD_OMEGA=0.0 \
+uv run hibana serve flashnext --fast --port 30004
+```
+
+Key settings:
+- **`HIBANA_SSM_STATE=fp32` (strongly recommended):** Flash-Next's `--fast` default `int8` quantized GDN
+  recurrent state drops `LiveCodeBench v6` by 25 percentage points on this hardware; switching SSM state
+  to `fp32` restores full coding accuracy at negligible cost in memory or throughput.
+- **`HIBANA_SSD=0`:** required while `HIBANA_LOOP_PASSES > 1` (the SSD KV tier currently targets `T = 1`
+  layer layouts).
+- **`HIBANA_LOOP_CD_OMEGA` / `HIBANA_LOOP_CD_REF`:** LoopCD-Hidden extrapolation weight (`0.0` disables it)
+  and reference pass override (`first` anchors on pass 0; `prev` anchors on pass `T - 1`).
+
+### Looped quality on 1× DGX Spark (3-bit W3 + FP32 SSM)
+
+#### Jason Titus 336-item greedy scorecard (3-way paired: `T=1`, `T=2`, `T=3`)
+
+All three arms ran on the same single DGX Spark with the 3-bit calibrated checkpoint (`W3`), `HIBANA_SSM_STATE=fp32`,
+`HIBANA_MOE_KEEP=10`, `HIBANA_MOE_BUDGET=0`, exact `1:0.0` verification acceptance, `HIBANA_THINK_GUARD=0`,
+`HIBANA_LOOP_CD_OMEGA=0.0`, and concurrency `4` (`T=3` anchored with `HIBANA_LOOP_CD_REF=first`).
+
+| Split (items) | `T=1` base | `T=2` (`default_t2`) | `T=3` (`first` ref) | `T=2` vs `T=1` |
+|---|---:|---:|---:|---|
+| **Deep `<think>` total (120)** | 82 (68.3%) | **98 (81.7%)** | 86 (71.7%) | **+13.3 pp** (`21W/5L`, `p=0.0025`, -25.7% tok) |
+| — AIME 2025/2026 (30) | 23 (76.7%) | **26 (86.7%)** | 25 (83.3%) | +10.0 pp |
+| — GPQA Diamond (50) | 44 (88.0%) | **46 (92.0%)** | 40 (80.0%) | +4.0 pp |
+| — LiveCodeBench v6 (40) | 15 (37.5%) | **26 (65.0%)** | 21 (52.5%) | **+27.5 pp** (`p=0.0074`) |
+| **Direct non-`<think>` total (216)** | **191 (88.4%)** | 174 (80.6%) | 175 (81.0%) | -7.9 pp (`3W/20L`, `p=0.0005`) |
+| **Overall (336)** | 273 (81.3%) | 272 (81.0%) | 261 (77.7%) | -0.3 pp |
+| **Simple `enable_thinking` router** (`Direct -> T=1`, `<think> -> T=2`) | — | **289 (86.0%)** | — | **+4.8 pp** over `T=1` alone |
+
+On Deep `<think>`, `T=2` also significantly outperforms `T=3` on the current `default_t2` sidecar (`18W/6L`,
+`p = 0.0227`, -18.1% tokens).
+
+#### SWE-bench Verified (`n=20` arm64 subset, `mini-swe-agent` native `bash` tool calls)
+
+Paired 2-way run across 9 repositories (`thinking=True`, greedy `temp=0.0`, `step_limit=60`, graded with the
+official `swebench` arm64 Docker harness, 0 infrastructure errors):
+
+| Arm | Resolved | `<15m` (9) | `15m-1h` (7) | `1-4h` (4) | Total turns | Total completion tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| **`T=1` base** | **16/20 (80.0%)** | 7/9 | 7/7 | 2/4 | 791 | 320,557 |
+| **`T=2` (`default_t2`)** | 14/20 (70.0%) | 7/9 | 6/7 | 1/4 | **635** | **274,802** |
+
+Exact paired McNemar is a statistical tie (`1W/3L`, `p = 0.625`; 13 solved by both, union `17/20 = 85.0%`).
+On the 13 issues solved by both arms, `T=2` cut mean turns by **-31.9%** (`24.0` vs `35.2`) and mean
+completion tokens by **-50.3%** (`7,305` vs `14,692`).
+
+#### Practical takeaway
+
+`T=2` gives a large, statistically significant boost on single-turn deep reasoning (`<think>`), while `T=1`
+remains stronger on direct non-thinking queries and faster for multi-turn tool-using agent loops. Routing
+direct and tool-calling traffic to `T=1` and single-turn deep `<think>` traffic to `T=2` captures both gains.
+
+---
+
+## Speed fork: what runs where
 
 `HIBANA_FORK=on` (the default) turns on two groups of changes. The served profile decides which ones run.
 
