@@ -127,37 +127,37 @@ Key settings:
 
 ### Looped quality on 1× DGX Spark (3-bit W3 + FP32 SSM)
 
-#### 1. Jason Titus 336-item greedy scorecard (3-way paired: `T=1`, `T=2`, `T=3`)
+![Hibana Live Auto-Router 3-Bit Flash-Next on 1× DGX Spark vs FP8 on 1× H200 (37/40 = 92.5% LCB v6)](docs/assets/hibana_auto_router_336.png)
 
-All three arms ran on the same single DGX Spark with the 3-bit calibrated checkpoint (`W3`), `HIBANA_SSM_STATE=fp32`,
-`HIBANA_MOE_KEEP=10`, `HIBANA_MOE_BUDGET=0`, exact `1:0.0` verification acceptance, `HIBANA_THINK_GUARD=0`,
-`HIBANA_LOOP_CD_OMEGA=0.0`, and concurrency `4` (`T=3` anchored with `HIBANA_LOOP_CD_REF=first`).
+#### 1. Live-production Smart Router (`flashnext-auto`, `temp=1.0, top_p=0.95, top_k=20`, 49k `<think>` cap)
+
+Single `flashnext-auto` server (`keep=10`, `fp32` SSM, `c=4`, `T=1` fast relaxed on Direct, `T=2` exact on Deep `<think>`), with our patched `think_close.py` line-start fence fix + `HIBANA_THINK_GUARD=1` (`44k / 0.90`) on LiveCodeBench v6:
+
+| Suite (items) | Route | Score | Notes |
+|---|---|---:|---|
+| **LiveCodeBench v6 (`n=40`)** | `T=2` exact | **`37 / 40 (92.5%)`** | **Easy `10/10`, Medium `12/12`, Hard `15/18`**; `0` caps, `0` repetition loops (`31/40 = 77.5%` under strict `<=24k` cap; `11W/0L, p=0.00098` vs pre-fix `26/40`) |
+| **AIME 2025 (`n=30`)** | `T=2` exact | **`27 / 30 (90.0%)`** | `1` cap (`49k`) |
+| **GPQA Diamond (`n=50`)** | `T=2` exact | **`46 / 50 (92.0%)`** | `1` cap (`49k`) |
+| **Deep `<think>` composite (`n=120`)** | `T=2` exact | **`110 / 120 (91.7%)`** | vs H200 FP8 Merged `104 / 120 (86.7%)` |
+| **Direct (`n=216`)** | `T=1` fast | **`182 / 216 (84.3%)`** | HumanEval+ `151/164` + Direct52 `31/52` (`temp=1.0`) |
+| **Pooled composite (`n=336`)** | `flashnext-auto` | **`292 / 336 (86.9%)`** | vs H200 FP8 Merged `287 / 336 (85.4%)` |
+
+#### 2. Paired 3-way greedy ablation (`T=1`, `T=2`, `T=3`; pre-fix `think_close.py`, 24k cap)
+
+All three arms ran on the same single DGX Spark (`W3`, `HIBANA_SSM_STATE=fp32`, `HIBANA_MOE_KEEP=10`, `HIBANA_MOE_BUDGET=0`, exact `1:0.0` verification acceptance, `HIBANA_THINK_GUARD=0`, `HIBANA_LOOP_CD_OMEGA=0.0`, `c=4`, `T=3` anchored with `HIBANA_LOOP_CD_REF=first`):
 
 | Split (items) | `T=1` base | `T=2` (`default_t2`) | `T=3` (`first` ref) | `T=2` vs `T=1` |
 |---|---:|---:|---:|---|
 | **Deep `<think>` total (120)** | 82 (68.3%) | **98 (81.7%)** | 86 (71.7%) | **+13.3 pp** (`21W/5L`, `p=0.0025`, -25.7% tok) |
-| — AIME 2025/2026 (30) | 23 (76.7%) | **26 (86.7%)** | 25 (83.3%) | +10.0 pp |
-| — GPQA Diamond (50) | 44 (88.0%) | **46 (92.0%)** | 40 (80.0%) | +4.0 pp |
-| — LiveCodeBench v6 (40) | 15 (37.5%) | **26 (65.0%)** | 21 (52.5%) | **+27.5 pp** (`p=0.0074`) |
+| — AIME 2025 (30) | 24 (80.0%) | **26 (86.7%)** | 23 (76.7%) | +6.7 pp |
+| — GPQA Diamond (50) | 43 (86.0%) | **46 (92.0%)** | 42 (84.0%) | +6.0 pp |
+| — LiveCodeBench v6 (40, pre-fix 24k) | 15 (37.5%) | **26 (65.0%)** | 21 (52.5%) | **+27.5 pp** (`p=0.0074`) |
 | **Direct non-`<think>` total (216)** | **191 (88.4%)** | 174 (80.6%) | 175 (81.0%) | -7.9 pp (`3W/20L`, `p=0.0005`) |
 | **Overall (336)** | 273 (81.3%) | 272 (81.0%) | 261 (77.7%) | -0.3 pp |
 | **Smart router (`Direct -> T=1`, `<think> -> T=2`)** | — | **289 (86.0%)** | — | **+4.8 pp** over `T=1` alone |
 
 On Deep `<think>`, `T=2` also significantly outperforms `T=3` on the current `default_t2` sidecar (`18W/6L`,
 `p = 0.0227`, -18.1% tokens).
-
-#### 2. Live-production Smart Router (`flashnext-auto`, `temp=1.0, top_p=0.95, top_k=20`, 49k `<think>` cap)
-
-Single `flashnext-auto` server (`keep=10`, `fp32` SSM, `c=4`, `T=1` fast relaxed on Direct, `T=2` exact on Deep `<think>`), with our patched `think_close.py` line-start fence fix + `HIBANA_THINK_GUARD=1` (`44k / 0.90`) on LiveCodeBench v6:
-
-| Suite (items) | Route | Score | Notes |
-|---|---|---:|---|
-| **LiveCodeBench v6 (`n=40`)** | `T=2` exact | **`37 / 40 (92.5%)`** | **Easy `10/10`, Medium `12/12`, Hard `15/18`**; `0` caps, `0` repetition loops (`31/40 = 77.5%` under strict `<=24k` cap) |
-| **AIME 2025 (`n=30`)** | `T=2` exact | **`27 / 30 (90.0%)`** | `1` cap (`49k`) |
-| **GPQA Diamond (`n=50`)** | `T=2` exact | **`46 / 50 (92.0%)`** | `1` cap (`49k`) |
-| **Deep `<think>` composite (`n=120`)** | `T=2` exact | **`110 / 120 (91.7%)`** | vs H200 FP8 Merged `104 / 120 (86.7%)` |
-| **Direct (`n=216`)** | `T=1` fast | **`182 / 216 (84.3%)`** | HumanEval+ `151/164` + Direct52 `31/52` (`temp=1.0`) |
-| **Pooled composite (`n=336`)** | `flashnext-auto` | **`292 / 336 (86.9%)`** | vs H200 FP8 Merged `287 / 336 (85.4%)` |
 
 #### Practical takeaway
 
