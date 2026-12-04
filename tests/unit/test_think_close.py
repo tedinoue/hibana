@@ -131,3 +131,4 @@ def test_inline_prose_triple_backticks_do_not_mask_close():
     z = _logits(1)
     assert tc.sample(z, [r_stuck], [NL], ex._think_nl, fence_par_flags=[tc.fence_par(r_stuck)])
     assert bool(torch.isfinite(z[0, tc.CLOSE_ID]))
+    tc.uninstall()

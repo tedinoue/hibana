@@ -117,3 +117,64 @@ def test_visible_rewrites_leave_a_grammar_constrained_request_alone():
     params = SamplingParams(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,))
     req = _serve(Request([1, tg._OPEN_ID], params, grammar=_JsonGrammar(armed=False)), [*range(1000, 1071), tg._EOS_ID, 9000, 9001, tg._EOS_ID])
     assert (req.finish_reason, req.output_ids[71:]) == ("stop", [tg._CLOSE_ID, 9000, 9001, tg._EOS_ID])
+
+
+def test_post_close_eos_rescues_empty_or_whitespace_only_and_never_hijacks_short_answers():
+    tg.reset_tokenizer()
+    # Empty or whitespace-only EOS right after forced </think> is rescued once with "\n\n".
+    for tail in ([tg._EOS_ID], [271, tg._EOS_ID], [220, 198, tg._EOS_ID]):
+        params = SamplingParams(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,))
+        req = Request([1, tg._OPEN_ID], params)
+        _serve(req, [*range(1000, 1071), tg._EOS_ID], chunk=8)  # premature EOS -> forced </think>
+        revised = tg.apply_think_guard(req, list(tail), enabled_override=True)
+        assert revised[-1] == tg._NL2_ID and req._tg_v2.rescued_post_close, (tail, revised)
+
+    # Valid short visible answers (single letter or "#### 123") stop cleanly on EOS without double-answer injection.
+    for short_ans in (
+        [271, 34, tg._EOS_ID],                # "\n\nC" + EOS
+        [40, tg._EOS_ID],                     # "I" + EOS
+        [271, 794, 220, 16, 17, 18, tg._EOS_ID],  # "\n\n#### 123" + EOS
+    ):
+        params = SamplingParams(max_new_tokens=4096, stop_token_ids=(tg._EOS_ID,))
+        req = Request([1, tg._OPEN_ID], params)
+        _serve(req, [*range(1000, 1071), tg._EOS_ID], chunk=8)
+        # Emit answer and EOS in one round or across two rounds: neither may rewrite EOS.
+        revised = tg.apply_think_guard(req, list(short_ans), enabled_override=True)
+        assert revised == short_ans and req._tg_v2.stopped and not req._tg_v2.rescued_post_close, (short_ans, revised)
+
+        req2 = Request([1, tg._OPEN_ID], params)
+        _serve(req2, [*range(1000, 1071), tg._EOS_ID], chunk=8)
+        r_body = tg.apply_think_guard(req2, list(short_ans[:-1]), enabled_override=True)
+        r_eos = tg.apply_think_guard(req2, [tg._EOS_ID], enabled_override=True)
+        assert r_body == short_ans[:-1] and r_eos == [tg._EOS_ID] and not req2._tg_v2.rescued_post_close
+
+
+def test_unfenced_code_and_numeric_literals_do_not_trigger_false_rep_stops():
+    tg.reset_tokenizer()
+    # Powers-of-ten numeric tuple inside <think> and inside unfenced Python ("def ...") must not trip repetition guard.
+    pow10_body = []
+    for k in range(1, 15):
+        pow10_body.extend([220, 16] + [15] * k + [11])  # " 10...0," up to 10^14
+    # In <think>: numeric literals pass cleanly without premature forced </think>.
+    req_t, change_t = _stream([*range(2000, 2060), *pow10_body, *range(2060, 2100)], prompt=[tg._OPEN_ID])
+    assert change_t is None and req_t._tg_v2.phase == "think", change_t
+
+    # In visible output without ``` fences: line-start "def" enters unfenced code mode and preserves pow10.
+    unfenced = [271, 727, 2001, 25, 198, *pow10_body, 198, 2002, tg._EOS_ID]
+    req_v, change_v = _stream(unfenced)
+    assert change_v is None and req_v._tg_v2.in_unfenced_code, change_v
+
+
+def test_regex_alternations_inside_think_do_not_trigger_long_lownov():
+    tg.reset_tokenizer()
+    # Repeating 24-token regex alternation branches inside <think> must not trip long_lownov at k=4.
+    regex_branch = [
+        32191, 47, 2050, 29762, 15, 12, 24, 7334, 8, 2051, 58, 2205,
+        6391, 30, 3164, 30, 47, 2052, 29762, 15, 12, 24, 7334, 8,
+    ]  # 24 tokens, >50% syntax/digit tokens
+    stream = [*range(3000, 3040)]
+    for b in range(5):
+        stream.extend(regex_branch)
+        stream.extend([91, 3100 + b])  # "|" separator + distinct branch token
+    req, change = _stream(stream, prompt=[tg._OPEN_ID])
+    assert change is None and req._tg_v2.phase == "think", change

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import torch
 
+from hibana.engine import think_guard as _think_guard
 from hibana.engine.think_guard import think_ids as _think_ids
 
 
@@ -99,6 +100,7 @@ def install(ex, tok) -> None:
     ex._think_bt = bt.to(ex.device)
     ex._think_dq = dq.to(ex.device)
     ex._think_decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+    _think_guard.install_tokenizer(tok)
     ACTIVE = True  # last: an install that raised part-way leaves the text parser in charge
 
 
@@ -114,6 +116,7 @@ def uninstall() -> None:
     global ACTIVE, _NL_HOST, _FENCE_HOST, _BT_HOST, _DQ_HOST
     ACTIVE = False
     _NL_HOST, _FENCE_HOST, _BT_HOST, _DQ_HOST = [], [], [], []
+    _think_guard.reset_tokenizer()
 
 
 def think_open(r, decode=None) -> bool:

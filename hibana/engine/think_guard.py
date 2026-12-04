@@ -23,12 +23,88 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import re
 import sys
 
 from hibana import fork  # noqa: E402  (upstream, HIBANA_FORK=off, has no think guard)
 from hibana.engine.config import current
 
 _CFG = None  # the EngineConfig the constants below were resolved from (None: not yet)
+
+# Default Qwen-family token classes for tokenizer-free callers; install_tokenizer() populates exact vocab sets at startup.
+_DEFAULT_WS_IDS: frozenset[int] = frozenset((
+    197, 198, 199, 200, 201, 216, 217, 218, 219, 220,
+    256, 257, 260, 262, 271, 285, 297, 309, 317, 336,
+    388, 406, 454, 493, 556,
+))
+_DEFAULT_NL_IDS: frozenset[int] = frozenset((198, 271, 317))
+_DEFAULT_CODE_START_IDS: frozenset[int] = frozenset((
+    464, 727, 1005, 1032, 1193, 1445, 1628, 1662, 7449, 8746,
+))
+_DEFAULT_NUM_FMT_IDS: frozenset[int] = _DEFAULT_WS_IDS | frozenset((
+    7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 58, 60, 62,
+))
+_DEFAULT_SYNTAX_IDS: frozenset[int] = _DEFAULT_NUM_FMT_IDS | frozenset((
+    27, 28, 29, 30, 59, 61, 90, 91, 92, 2205, 3164, 6391, 7334, 29762, 32191,
+))
+
+_WS_IDS: frozenset[int] = _DEFAULT_WS_IDS
+_NL_IDS: frozenset[int] = _DEFAULT_NL_IDS
+_CODE_START_IDS: frozenset[int] = _DEFAULT_CODE_START_IDS
+_NUM_FMT_IDS: frozenset[int] = _DEFAULT_NUM_FMT_IDS
+_SYNTAX_IDS: frozenset[int] = _DEFAULT_SYNTAX_IDS
+
+_NUM_FMT_RE = re.compile(r"^[\s0-9,._+\-*()\[\]:;]+$")
+_SYNTAX_CHARS = frozenset("()[]{}|?+*\\=:;<>^$~`@#&%/")
+_CODE_START_KW = frozenset((
+    "def", "class", "import", "from", "async", "function", "struct", "enum", "package", "#include",
+))
+
+
+def install_tokenizer(tok) -> None:
+    """Build exact vocab token-class sets once at engine startup so whitespace, unfenced code, numeric literals,
+    and regex/code syntax checks match the active checkpoint's tokenizer without per-step decoding."""
+    global _WS_IDS, _NL_IDS, _CODE_START_IDS, _NUM_FMT_IDS, _SYNTAX_IDS
+    vocab = tok._tok.get_vocab(with_added_tokens=True)
+    ws, nl, code_start, num_fmt, syntax = set(), set(), set(), set(), set()
+    for surface, i in vocab.items():
+        if not surface or surface.startswith("<|"):
+            continue
+        s = surface.replace("Ġ", " ").replace("Ċ", "\n").replace("ĉ", "\t")
+        if s.isspace():
+            ws.add(i)
+        if "\n" in s:
+            nl.add(i)
+        if s == s.lstrip() and s.rstrip() in _CODE_START_KW:
+            code_start.add(i)
+        if _NUM_FMT_RE.match(s):
+            num_fmt.add(i)
+            syntax.add(i)
+        elif any(ch in _SYNTAX_CHARS for ch in s):
+            syntax.add(i)
+    _WS_IDS = frozenset(ws) or _DEFAULT_WS_IDS
+    _NL_IDS = frozenset(nl) or _DEFAULT_NL_IDS
+    _CODE_START_IDS = frozenset(code_start) or _DEFAULT_CODE_START_IDS
+    _NUM_FMT_IDS = frozenset(num_fmt) or _DEFAULT_NUM_FMT_IDS
+    _SYNTAX_IDS = frozenset(syntax) or _DEFAULT_SYNTAX_IDS
+
+
+def reset_tokenizer() -> None:
+    """Restore default token-class sets when an engine uninstalls its tokenizer tables."""
+    global _WS_IDS, _NL_IDS, _CODE_START_IDS, _NUM_FMT_IDS, _SYNTAX_IDS
+    _WS_IDS = _DEFAULT_WS_IDS
+    _NL_IDS = _DEFAULT_NL_IDS
+    _CODE_START_IDS = _DEFAULT_CODE_START_IDS
+    _NUM_FMT_IDS = _DEFAULT_NUM_FMT_IDS
+    _SYNTAX_IDS = _DEFAULT_SYNTAX_IDS
+
+
+def _is_numeric_gram(gram: tuple[int, ...]) -> bool:
+    return all(t in _NUM_FMT_IDS for t in gram)
+
+
+def _is_code_syntax_gram(gram: tuple[int, ...]) -> bool:
+    return sum(1 for t in gram if t in _SYNTAX_IDS) * 2 >= len(gram)
 
 
 def _resolve() -> None:
@@ -211,7 +287,11 @@ class _PhaseWindow:
                     if triggered is None:
                         if cnt >= long_hard_k:
                             triggered = f"long_n{long_n}_k{cnt}"
-                        elif cnt >= long_k and self._novelty_ratio() < long_nov_max:
+                        elif (
+                            cnt >= long_k
+                            and self._novelty_ratio() < long_nov_max
+                            and not (is_think and _is_code_syntax_gram(gram))
+                        ):
                             triggered = f"long_lownov_n{long_n}_k{cnt}"
 
             if blen >= _SHORT_N:
@@ -226,7 +306,7 @@ class _PhaseWindow:
                 if not dq or t - dq[-1] >= _SHORT_N:
                     dq.append(t)
                     cnt = len(dq)
-                    if triggered is None:
+                    if triggered is None and not _is_numeric_gram(gram):
                         if cnt >= short_hard_k and self._novelty_ratio() < _SHORT_HARD_NOV_MAX:
                             triggered = f"short_hard_n{_SHORT_N}_k{cnt}"
                         elif cnt >= short_k and self._novelty_ratio() < _SHORT_NOVELTY_MAX:
@@ -289,10 +369,14 @@ class _GuardState:
         "forced_close",
         "think_tokens",
         "vis_tokens",
+        "has_non_ws_visible",
         "win",
         "stopped",
         "in_tool_call",
         "in_code_fence",
+        "in_unfenced_code",
+        "in_think_fence",
+        "at_line_start",
         "rescued_post_close",
     )
 
@@ -301,10 +385,14 @@ class _GuardState:
         self.forced_close: bool = False
         self.think_tokens: int = 0
         self.vis_tokens: int = 0
+        self.has_non_ws_visible: bool = False
         self.win: _PhaseWindow = _PhaseWindow()
         self.stopped: bool = False
         self.in_tool_call: bool = False
         self.in_code_fence: bool = False
+        self.in_unfenced_code: bool = False
+        self.in_think_fence: bool = False
+        self.at_line_start: bool = True
         self.rescued_post_close: bool = False
 
 
@@ -385,12 +473,43 @@ def think_close_bias(r) -> float:
     return _SOFT_BIAS_MAX + frac2 * (firm - _SOFT_BIAS_MAX)
 
 
+def _push_think_tokens(st: _GuardState, tokens: list[int]) -> str | None:
+    """Check thinking tokens while honoring fenced code blocks drafted inside <think>."""
+    seg: list[int] = []
+
+    def _mode() -> str:
+        return "code" if st.in_think_fence else "think"
+
+    for tok in tokens:
+        if tok in _FENCE_IDS and st.at_line_start:
+            if seg:
+                rep = st.win.push_and_check(seg, mode=_mode())
+                seg.clear()
+                if rep is not None:
+                    return rep
+            st.in_think_fence = not st.in_think_fence
+            st.win = _PhaseWindow()
+            st.at_line_start = False
+            continue
+        seg.append(tok)
+        if tok in _NL_IDS:
+            st.at_line_start = True
+        elif tok not in _WS_IDS:
+            st.at_line_start = False
+
+    if seg:
+        return st.win.push_and_check(seg, mode=_mode())
+    return None
+
+
 def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None, str]:
     seg: list[int] = []
 
     def _cur_ctx() -> tuple[str, str]:
         if st.in_code_fence:
             return "code", "code_fence"
+        if st.in_unfenced_code:
+            return "code", "code_unfenced"
         return "prose", "prose"
 
     for tok in tokens:
@@ -402,10 +521,26 @@ def _push_visible_tokens(st: _GuardState, tokens: list[int]) -> tuple[str | None
                 if rep is not None:
                     return rep, ctx
             st.in_code_fence = not st.in_code_fence
+            st.in_unfenced_code = False
             st.win = _PhaseWindow()
+            st.at_line_start = False
             continue
 
+        if not st.in_code_fence and not st.in_unfenced_code and st.at_line_start and tok in _CODE_START_IDS:
+            if seg:
+                mode, ctx = _cur_ctx()
+                rep = st.win.push_and_check(seg, mode=mode)
+                seg.clear()
+                if rep is not None:
+                    return rep, ctx
+            st.in_unfenced_code = True
+            st.win = _PhaseWindow()
+
         seg.append(tok)
+        if tok in _NL_IDS:
+            st.at_line_start = True
+        elif tok not in _WS_IDS:
+            st.at_line_start = False
 
     if seg:
         mode, ctx = _cur_ctx()
@@ -478,10 +613,15 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         st.phase = "visible"
         st.in_tool_call = False
         st.in_code_fence = False
+        st.in_unfenced_code = False
+        st.in_think_fence = False
+        st.at_line_start = True
         st.win = _PhaseWindow()
         tail_vis = emitted[idx + 1 :]
         if tail_vis:
             st.vis_tokens += len(tail_vis)
+            if any(t not in _WS_IDS and t not in stops for t in tail_vis):
+                st.has_non_ws_visible = True
             _push_visible_tokens(st, tail_vis)
         return emitted
 
@@ -499,8 +639,12 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
             out[-1] = _CLOSE_ID
             st.phase = "visible"
             st.forced_close = True
+            st.has_non_ws_visible = False
             st.in_tool_call = False
             st.in_code_fence = False
+            st.in_unfenced_code = False
+            st.in_think_fence = False
+            st.at_line_start = True
             st.win = _PhaseWindow()
             _latch_exact(r)
             _log(r, f"type=premature_eos rescued premature EOS inside <think> at out_len={out_len}")
@@ -519,7 +663,7 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
                 budget_hit = True
 
         # 3. Multi-scale repetition check inside <think>
-        rep_reason = st.win.push_and_check(emitted, mode="think")
+        rep_reason = _push_think_tokens(st, emitted)
 
         if budget_hit or rep_reason is not None:
             out = list(emitted)
@@ -527,8 +671,12 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
                 out[-1] = _CLOSE_ID
                 st.phase = "visible"
                 st.forced_close = True
+                st.has_non_ws_visible = False
                 st.in_tool_call = False
                 st.in_code_fence = False
+                st.in_unfenced_code = False
+                st.in_think_fence = False
+                st.at_line_start = True
                 st.win = _PhaseWindow()
                 if rep_reason is not None:
                     _latch_exact(r)
@@ -542,12 +690,15 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
     # the visible-phase rewrites below skip such a request. (Thinking is free, the grammar starts after </think>.)
     constrained = getattr(r, "grammar", None) is not None
 
-    # Visible phase: rescue immediate empty EOS right after a forced budget close
+    # Visible phase: rescue immediate empty EOS right after a forced budget close only when no non-whitespace visible content was emitted
     if not ignore_eos and emitted[-1] in stops:
+        if any(t not in _WS_IDS and t not in stops for t in emitted[:-1]):
+            st.has_non_ws_visible = True
         if (
             st.forced_close
             and not constrained
             and not st.rescued_post_close
+            and not st.has_non_ws_visible
             and st.vis_tokens + len(emitted) <= 8
             and (max_tok == 0 or (max_tok - out_len) >= 64)
         ):
@@ -561,6 +712,8 @@ def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = Non
         return emitted
 
     st.vis_tokens += len(emitted)
+    if any(t not in _WS_IDS and t not in stops for t in emitted):
+        st.has_non_ws_visible = True
     rep_reason, ctx = _push_visible_tokens(st, emitted)
     if rep_reason is not None:
         if not ignore_eos and not constrained:
