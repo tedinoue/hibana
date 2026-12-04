@@ -275,6 +275,13 @@ class FlashNext:
                              f"the target loops {passes} passes over {start}..{end}")
         cfg_omega = current().loop_cd_omega
         self.loop_cd_omega = cfg_omega if cfg_omega != 0.0 else a.loop_cd_omega
+        cfg_ref = getattr(current(), "loop_cd_ref", None)
+        if cfg_ref is not None:
+            if cfg_ref not in ("first", "prev"):
+                raise ValueError(f"unsupported HIBANA_LOOP_CD_REF: {cfg_ref!r}")
+            self.loop_cd_ref = cfg_ref
+        else:
+            self.loop_cd_ref = a.loop_cd_ref
         # LoRAs: an extra core visit takes `pass.{p}.layers.{L}`, the coda layers (only in a looped run) `coda.layers.{L}`; pass 0 has none.
         # The visit views own their mixer and moe objects, so attaching never touches pass 0; the coda layers are the checkpoint's own objects.
         for st in self.plan:
@@ -312,7 +319,8 @@ class FlashNext:
                 if st.p == 0:
                     s_0 = hyper
                 if edit_after:
-                    s_ref = s_0 if getattr(adapter, "loop_cd_ref", "prev") == "first" else s_prev
+                    cd_ref = getattr(self, "loop_cd_ref", getattr(adapter, "loop_cd_ref", "prev"))
+                    s_ref = s_0 if cd_ref == "first" else s_prev
                     hyper, normed = adapter.loop_cd(hyper, s_ref, omega=cd_omega), None
                 s_prev = hyper
             if layer.index in ctx.feature_request.layers and (st.p == passes - 1 or not start <= st.index < end):

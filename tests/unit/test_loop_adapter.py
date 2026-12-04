@@ -160,3 +160,30 @@ def test_loop_cd_matches_the_authors_numpy(rms_mode):
     r_bf = torch.from_numpy(s_ref).to(torch.bfloat16)
     assert ad.loop_cd(s_bf, r_bf, omega=0.0) is s_bf
     assert ad.loop_cd(s_bf, r_bf, omega=0.15).dtype == torch.bfloat16
+
+
+def test_delta_rms_match_and_s_hat_rms_match():
+    """Open-channel v4 mode: s_hat uses rms_match(ns, af), delta is RMS-matched to anchor/h, and gm/dk/gamma take tanh."""
+    w = weights(9)
+    meta = dict(META, s_hat_mode="rms_match", delta_rms_match=True)
+    ad = LoopAdapter({k: torch.from_numpy(v) for k, v in w.items()}, meta)
+    anchor, s_prev, h = (torch.from_numpy(a) * 20.0 for a in acts(10))  # large residual highway RMS ~20
+    # Entry reference (matching looped_qwen_next.loop_math.FourStreamWorkspaceEntry)
+    af, sf = streams(anchor, HC, H), streams(s_prev, HC, H)
+    ns = rms_norm_mult(sf, 1.0 + torch.from_numpy(w["workspace_entry.norm_s.weight"]))
+    na = rms_norm_mult(af, 1.0 + torch.from_numpy(w["workspace_entry.norm_a.weight"]))
+    s_hat = ns * (torch.sqrt(af.pow(2).mean(-1, keepdim=True) + 1e-6) / torch.sqrt(ns.pow(2).mean(-1, keepdim=True) + 1e-6))
+    cat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1)
+    d_e = streams((cat @ torch.from_numpy(w["workspace_entry.entry_a_t"])) @ torch.from_numpy(w["workspace_entry.entry_b_t"]), HC, H)
+    d_e = d_e * (torch.sqrt(af.pow(2).mean(-1, keepdim=True) + 1e-6) / torch.sqrt(d_e.pow(2).mean(-1, keepdim=True) + 1e-6))
+    want_e = (af + torch.from_numpy(w["pass.1.workspace_entry.gs_tanh"]) * (s_hat - af)
+              + torch.tanh(torch.from_numpy(w["pass.1.workspace_entry.gm"])) * d_e).flatten(-2)
+    torch.testing.assert_close(ad.entry(1, anchor, s_prev), want_e, rtol=1e-5, atol=1e-5)
+    # Mixer reference (matching GroupedCrossPassMixer)
+    hf = streams(h, HC, H)
+    u = rms_norm_mult(sf, 1.0 + torch.from_numpy(w["mixer.16.norm.weight"])).flatten(-2)
+    d_m = streams((u @ torch.from_numpy(w["mixer.16.mix_a_t"])) @ torch.from_numpy(w["mixer.16.mix_b_t"]), HC, H)
+    d_m = d_m * (torch.sqrt(hf.pow(2).mean(-1, keepdim=True) + 1e-6) / torch.sqrt(d_m.pow(2).mean(-1, keepdim=True) + 1e-6))
+    dk = torch.from_numpy(w["pass.1.mixer.16.one_plus_dkappa"]) - 1.0
+    want_m = ((1.0 + torch.tanh(dk)) * hf + torch.tanh(torch.from_numpy(w["pass.1.mixer.16.gamma"])) * d_m).flatten(-2)
+    torch.testing.assert_close(ad.mixer(1, 16, h, s_prev), want_m, rtol=1e-5, atol=1e-5)

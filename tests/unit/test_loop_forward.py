@@ -173,3 +173,14 @@ def test_loop_cd_runs_before_coda_and_breaks_fusion(monkeypatch):
         assert len(cd) == 1 and cd[0][1] == 0.15
         expected_ref = 32.0 if ref_mode == "first" else (1601.0 + 16 * 1001)
         assert cd[0][3] == expected_ref
+    # Model-level loop_cd_ref (from HIBANA_LOOP_CD_REF) overrides sidecar's loop_cd_ref
+    log = []
+    m = model(3, log)
+    m.loop_cd_omega = 0.15
+    m.loop_adapter.loop_cd_ref = "prev"
+    m.loop_cd_ref = "first"
+    ctx = NS(feature_request=NS(layers=set()))
+    monkeypatch.setattr(fm, "fk", NS(stream_mean=lambda hyper, hc, h: ("mean", hyper.item())))
+    m._looped_forward(torch.zeros(1), None, ctx, {})
+    cd = [e for e in log if e[0] == "loop_cd"]
+    assert len(cd) == 1 and cd[0][3] == 32.0

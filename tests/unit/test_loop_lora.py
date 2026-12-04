@@ -242,7 +242,7 @@ def test_build_loop_attaches_core_loras_to_extra_visits_and_coda_loras_to_the_co
     meta = dict(META, num_passes=2, core_end=32)
     ad = LoopAdapter({k: torch.from_numpy(v) for k, v in w.items()}, meta)
     monkeypatch.setattr(LoopAdapter, "from_sidecar", classmethod(lambda cls, d, dev: ad))
-    monkeypatch.setattr(fm, "current", lambda: NS(loop_adapter="x", loop_cd_omega=0.0))
+    monkeypatch.setattr(fm, "current", lambda: NS(loop_adapter="x", loop_cd_omega=0.0, loop_cd_ref=None))
     monkeypatch.setattr(fm, "get_tp_info", lambda: NS(size=1))
     m = fm.FlashNext.__new__(fm.FlashNext)
     target = dataclasses.replace(FLASHNEXT, loop=(16, 32, 2), hidden_size=8)

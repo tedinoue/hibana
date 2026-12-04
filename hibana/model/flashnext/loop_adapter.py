@@ -27,6 +27,13 @@ def rms_norm_mult(x4: torch.Tensor, mult: torch.Tensor, eps: float = EPS) -> tor
     return xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * mult
 
 
+def rms_match(src: torch.Tensor, ref: torch.Tensor, eps: float = EPS) -> torch.Tensor:
+    """Match FP32 RMS of `src` to `ref` along the last axis."""
+    src_rms = torch.sqrt(src.pow(2).mean(-1, keepdim=True) + eps)
+    ref_rms = torch.sqrt(ref.pow(2).mean(-1, keepdim=True) + eps)
+    return src * (ref_rms / src_rms)
+
+
 class LoopAdapter:
     """The adapter's tensors (a sidecar-format weights dict) on one device; `mult` tensors are `1 + w`, computed once."""
 
@@ -38,8 +45,10 @@ class LoopAdapter:
         self.mixer_layers = {int(i) for i in meta.get("mixer_layers", ())}
         if meta.get("mixer_source", "core_exit") != "core_exit":
             raise ValueError("only the core_exit mixer source is implemented")
-        if meta.get("s_hat_mode", "mul_ref_rms") != "mul_ref_rms":
-            raise ValueError("only s_hat_mode mul_ref_rms is implemented")
+        self.s_hat_mode = str(meta.get("s_hat_mode", "mul_ref_rms"))
+        if self.s_hat_mode not in ("mul_ref_rms", "rms_match"):
+            raise ValueError(f"unsupported s_hat_mode: {self.s_hat_mode!r}")
+        self.delta_rms_match = bool(meta.get("delta_rms_match", False))
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "prev"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
@@ -74,11 +83,20 @@ class LoopAdapter:
         af, sf = (streams(t.float(), self.hc, self.hidden) for t in (anchor, s_prev))
         ns = rms_norm_mult(sf, self.mult("workspace_entry.norm_s.weight"))
         na = rms_norm_mult(af, self.mult("workspace_entry.norm_a.weight"))
-        s_hat = ns * torch.sqrt(af.pow(2).mean(-1, keepdim=True) + EPS)
+        if self.s_hat_mode == "rms_match":
+            s_hat = rms_match(ns, af)
+        else:
+            s_hat = ns * torch.sqrt(af.pow(2).mean(-1, keepdim=True) + EPS)
         a_t, b_t = self.w["workspace_entry.entry_a_t"], self.w["workspace_entry.entry_b_t"]
         cat = torch.cat([ns.flatten(-2), na.flatten(-2)], dim=-1).to(a_t.dtype)
         delta = streams(((cat @ a_t) @ b_t).float(), self.hc, self.hidden)
-        gs, gm = (self.w[f"pass.{p}.workspace_entry.{n}"].float() for n in ("gs_tanh", "gm"))
+        gs = self.w[f"pass.{p}.workspace_entry.gs_tanh"].float()
+        if self.delta_rms_match:
+            delta = rms_match(delta, af)
+            gm_t = self.w.get(f"pass.{p}.workspace_entry.gm_tanh")
+            gm = gm_t.float() if gm_t is not None else torch.tanh(self.w[f"pass.{p}.workspace_entry.gm"].float())
+        else:
+            gm = self.w[f"pass.{p}.workspace_entry.gm"].float()
         return (af + gs * (s_hat - af) + gm * delta).flatten(-2).to(anchor.dtype)
 
     def has_mixer(self, layer: int) -> bool:
@@ -91,9 +109,17 @@ class LoopAdapter:
         u = rms_norm_mult(streams(s_prev.float(), self.hc, self.hidden), self.mult(f"mixer.{layer}.norm.weight")).flatten(-2)
         a_t, b_t = self.w[f"mixer.{layer}.mix_a_t"], self.w[f"mixer.{layer}.mix_b_t"]
         delta = streams(((u.to(a_t.dtype) @ a_t) @ b_t).float(), self.hc, self.hidden)
-        opd = self.w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"].float()
-        gamma = self.w[f"pass.{p}.mixer.{layer}.gamma"].float()
-        return (opd * streams(h.float(), self.hc, self.hidden) + gamma * delta).flatten(-2).to(h.dtype)
+        hf = streams(h.float(), self.hc, self.hidden)
+        if self.delta_rms_match:
+            delta = rms_match(delta, hf)
+            opd_t = self.w.get(f"pass.{p}.mixer.{layer}.one_plus_dkappa_tanh")
+            opd = opd_t.float() if opd_t is not None else 1.0 + torch.tanh(self.w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"].float() - 1.0)
+            gamma_t = self.w.get(f"pass.{p}.mixer.{layer}.gamma_tanh")
+            gamma = gamma_t.float() if gamma_t is not None else torch.tanh(self.w[f"pass.{p}.mixer.{layer}.gamma"].float())
+        else:
+            opd = self.w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"].float()
+            gamma = self.w[f"pass.{p}.mixer.{layer}.gamma"].float()
+        return (opd * hf + gamma * delta).flatten(-2).to(h.dtype)
 
     def has_prefix(self, prefix: str) -> bool:
         return any(k.startswith(prefix + ".") for k in self.w)

@@ -171,6 +171,7 @@ class EngineConfig:
     loop_passes: int = 1                      # HIBANA_LOOP_PASSES: the looped Flash-Next trial (cal/specs/HIBANA_LOOPED_SPEC.md); 1 = the checkpoint as shipped
     loop_adapter: str | None = None           # HIBANA_LOOP_ADAPTER: the MLX sidecar directory (mlx/default_t2); required when loop_passes > 1
     loop_cd_omega: float = 0.0                # HIBANA_LOOP_CD_OMEGA: optional LoopCD-Hidden extrapolation weight before Coda L32 (0.0: off)
+    loop_cd_ref: str | None = None            # HIBANA_LOOP_CD_REF: optional LoopCD reference pass override (first | prev; unset uses sidecar metadata)
     mtp_qsa_guide_local: int = 14336          # HIBANA_MTP_QSA_GUIDE_LOCAL: recent draft KV pages always kept with the guide
     mtp_qsa_guide_width: int = 2048           # HIBANA_MTP_QSA_GUIDE_WIDTH: selected distant pages copied per request
     mtp_qsa_guide_min_context: int = 65536    # HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT: minimum context before guided drafting activates
@@ -335,6 +336,7 @@ class EngineConfig:
             loop_passes=_positive(e, "HIBANA_LOOP_PASSES", 1),
             loop_adapter=_str(e, "HIBANA_LOOP_ADAPTER"),
             loop_cd_omega=_float(e, "HIBANA_LOOP_CD_OMEGA", 0.0),
+            loop_cd_ref=_str(e, "HIBANA_LOOP_CD_REF"),
             mtp_qsa_guide_local=_positive(e, "HIBANA_MTP_QSA_GUIDE_LOCAL", 14336),
             mtp_qsa_guide_width=_positive(e, "HIBANA_MTP_QSA_GUIDE_WIDTH", 2048),
             mtp_qsa_guide_min_context=_positive(e, "HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT", 65536),
