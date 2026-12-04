@@ -1,20 +1,23 @@
-# Hibana for Qwen3.8 Flash Next on one DGX Spark: speed fork & looped depth (`trial/looped-flashnext`)
+# Hibana for Qwen3.8 Flash Next on one DGX Spark: speed fork, looped depth & smart router
 
-This branch builds on the single-Spark speed fork of [Hibana](https://github.com/sharar-project/hibana)
-(upstream `main` at `dc188cf`) to add **recurrent-depth (looped) execution** for `flashnext`, running core
-layers `L16..31` for `T` passes per token with pre-folded MLX sidecar adapters, optional LoopCD-Hidden
-extrapolation, and `v4` `delta_rms_match` support.
+This fork of [Hibana](https://github.com/sharar-project/hibana) (upstream `main` at `dc188cf`) combines the
+single-Spark 3-bit speed stack with **Hibana-native recurrent-depth (looped) execution** and an **in-engine
+Smart Loop Router (`HIBANA_LOOP_ROUTER=auto`)** — serving `T=1` (fast) and `T=2` (deep) concurrently from
+one server, routing direct & tool-calling turns to `T=1` and single-turn `<think>` reasoning to `T=2`
+automatically (`v3` and `v4` `delta_rms_match` sidecar support, optional LoopCD-Hidden).
 
-With `HIBANA_LOOP_PASSES=1` (the default), the branch behaves identically to the speed fork (`fork/fast`):
-
-- **Fast profile (`--fast`, the default):** 197 tok/s for one request, against 145 on upstream Hibana, and
-  about 2.3–2.6× the fastest of six other Spark engines on a public benchmark (below). Quality on that
-  benchmark sits inside the spread of those six engines.
+- **Smart Loop Router (`HIBANA_LOOP_PASSES=2`, `HIBANA_LOOP_ROUTER=auto`):** one server exposes
+  `flashnext-auto`, `flashnext-t1`, and `flashnext-t2` with isolated per-depth prefix caches and per-depth
+  speculative acceptance (`T=1` fast relaxed, `T=2` exact). On 1× DGX Spark (3-bit W3 + `fp32` SSM +
+  `keep=10`), greedy paired routing scores **`289/336 (86.0%)`** (`+13.3 pp` on Deep `<think>`, `p=0.0025`,
+  `-25.7%` thinking tokens); at live `temp=1.0` with 49k cap + our `think_close.py` fix, **LiveCodeBench v6
+  hits `37/40 (92.5%)`** (`10/10` Easy, `12/12` Medium, `15/18` Hard, `0` caps; `110/120 = 91.7%` Deep
+  `<think>` composite).
+- **Fast profile (`--fast`, `T=1` default when no loop adapter is configured):** 197 tok/s for one request,
+  against 145 on upstream Hibana, and about 2.3–2.6× the fastest of six other Spark engines on a public
+  benchmark (below). Quality on that benchmark sits inside the spread of those six engines.
 - **Exact profile (`--exact`):** output distribution identical to upstream's exact. About 5% faster in English,
   slower in other languages (see [Non-English text](#non-english-text)).
-- **Looped Flash-Next (`HIBANA_LOOP_PASSES=2`):** executes `L16..31` twice per token (~73 tok/s at batch 1
-  in 3-bit `--fast` + FP32 SSM), lifting deep `<think>` reasoning by **+13.3 pp** (`98/120` vs `82/120`,
-  `p = 0.0025`) with **-25.7%** fewer thinking tokens on Jason Titus's 336-item benchmark.
 - **`HIBANA_FORK=off`:** upstream Hibana's behavior, for A/B comparison.
 
 > Measurements in this README were taken on one DGX Spark (GB10, 121 GB) with the pinned checkpoint
