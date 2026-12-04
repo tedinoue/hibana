@@ -65,9 +65,9 @@ class StateManager:
         self.recurrent = state_pool
         self.cache = cache
         self.requests: dict[int, Request] = {}  # admitted requests still owning resources, by id(): for `check`
-        self._prefetched: list[int] | None = None  # the ids `prefetch` last answered for: their restore is the scheduler's
+        self._prefetched: tuple[int, list[int]] | None = None  # (namespace, ids) `prefetch` last answered for
 
-    def can_admit(self, ids: list[int], reserve: int = 0) -> bool:
+    def can_admit(self, ids: list[int], reserve: int = 0, *, namespace: int = 1) -> bool:
         """Whether the request with ids can be admitted now. Pure: nothing is evicted, restored or allocated. Its
         uncached suffix and `reserve` decode pages (its own and, from the scheduler, the running requests' outstanding
         reserve) must fit in the free and evictable KV, and one slot of its own in the free and evictable slots, while a
@@ -75,23 +75,23 @@ class StateManager:
         locks them before it evicts. The decision holds for one request at a time, checked and then admitted."""
         if self.cache is None:
             return self.kv.free_count >= len(ids) + reserve and self.recurrent.free_count >= 1
-        match = self.cache.match(ids[:-1], touch=False)  # the last token must produce logits
+        match = self.cache.match(ids[:-1], touch=False, namespace=namespace)  # the last token must produce logits
         with self.cache._lock_node(match.node):
             return self.cache.fits(len(ids) - match.length + reserve, 1)
 
-    def prefetch(self, ids: list[int], reserve: int = 0) -> bool:
+    def prefetch(self, ids: list[int], reserve: int = 0, *, namespace: int = 1) -> bool:
         """The queue head's SSD restore, before `can_admit` (`SsdTier.restore_async`): False while a stored prefix is
         still coming back for it (the engine serves everyone else meanwhile), True when the head can be checked now. A
         restore starts only when its pages and slot, the rest of the prompt and `reserve` fit by the same pure count."""
         if self.cache is None:
             return True
-        self._prefetched = ids
-        return self.cache.restore_async(ids[:-1], reserve + 1)
+        self._prefetched = (namespace, ids)
+        return self.cache.restore_async(ids[:-1], reserve + 1, namespace=namespace)
 
-    def forget(self, ids: list[int]) -> None:
+    def forget(self, ids: list[int], *, namespace: int = 1) -> None:
         """A queued request is gone: a restore locking its path unlocks."""
         if self.cache is not None:
-            self.cache.release(ids[:-1])
+            self.cache.release(ids[:-1], namespace=namespace)
 
     def ensure_pages(self, count: int) -> None:
         if self.kv.free_count < count and self.cache is not None:
@@ -107,15 +107,16 @@ class StateManager:
         if req.slot >= 0 or req.pages is not None or req.reservation is not None or req.released:
             raise ValueError("request already owns resources or has been released")
         cache = self.cache
+        ns = getattr(req, "loop_passes", 1)
         match, lock, slot, own = None, None, -1, None
         try:
             if cache is not None:
-                if self._prefetched != ids:  # a direct caller's restore; the scheduler's head was prefetched (it may
-                    cache.restore(ids[:-1])  # go ahead without one while another restore holds the slot: no read here)
+                if self._prefetched != (ns, ids):  # a direct caller's restore; the scheduler's head was prefetched (it may
+                    cache.restore(ids[:-1], namespace=ns)  # go ahead without one while another restore holds the slot: no read here)
                 self._prefetched = None
-                match = cache.match(ids[:-1])  # last token must produce logits
+                match = cache.match(ids[:-1], namespace=ns)  # last token must produce logits
                 lock = cache.lock(match.node, owner=req)
-                cache.release(ids[:-1])  # a landed restore that locked this path for the request: the request's lock now
+                cache.release(ids[:-1], namespace=ns)  # a landed restore that locked this path for the request: the request's lock now
                 cache.evict(need_pages=len(ids) - match.length, need_slots=1)
             prefix = match.length if match is not None else 0
             slot = self.recurrent.alloc()
@@ -216,9 +217,10 @@ class StateManager:
         for snap in written:  # the one serving as its branching point: resumes from it are counted (`cache_stats`)
             if bp and snap.position <= bp < snap.position + GRID:
                 cache.branching.add(snap)
+        ns = getattr(req, "loop_passes", 1)
         owned = [-1] * req.prefix_len + req.page_ids
-        new_start = min(cache.insert(seq, req.pages[:p], written, page_ids=owned[:p]), p)
-        node = cache.node_at(seq)
+        new_start = min(cache.insert(seq, req.pages[:p], written, page_ids=owned[:p], namespace=ns), p)
+        node = cache.node_at(seq, namespace=ns)
         assert node is not None and node.snapshot is not None, "a checkpoint ends at a snapshot"
         lo = req.prefix_len
         dup = [q for q in req.page_ids[:new_start - lo] if q >= 0]
@@ -227,7 +229,7 @@ class StateManager:
             self.kv.free_ids(dup)
             req.page_ids[:new_start - lo] = [-1] * (new_start - lo)
         req.page_ids[new_start - lo:p - lo] = [-1] * (p - new_start)  # the cache's from now on
-        cache.backup(seq, tuple(s.position for s in written if not s.spare))
+        cache.backup(seq, tuple(s.position for s in written if not s.spare), namespace=ns)
         old = req.lock
         if old is not None and old.node is node:
             return
@@ -270,8 +272,9 @@ class StateManager:
             raise ValueError("recurrent commit needs both SSM and conv state")
         pages = pending.full_pages if count == len(pending.ids) and pending.full_pages is not None else torch.cat([req.pages, pending.pages[:count]])
         if ssm is not None:
-            self.recurrent.ssm_all[:, req.slot].copy_(ssm)
-            self.recurrent.conv_all[:, req.slot].copy_(conv)
+            n = ssm.shape[0]
+            self.recurrent.ssm_all[:n, req.slot].copy_(ssm)
+            self.recurrent.conv_all[:n, req.slot].copy_(conv)
             for name, value in (aux or {}).items():
                 self.recurrent.aux[name][req.slot].copy_(value)
         self._publish(req, count, pages)
@@ -301,7 +304,8 @@ class StateManager:
                     raise ValueError("reconstruction commit outside reservation")
         return slots
 
-    def commit_reconstructed(self, requests, counts, replay, conv_windows, *, verified_steps: int, aux_windows: dict | None = None) -> None:
+    def commit_reconstructed(self, requests, counts, replay, conv_windows, *, verified_steps: int,
+                             aux_windows: dict | None = None, n_layers: int | None = None) -> None:
         """Validate the whole batch before allowing reconstruction into private slots.
 
         Prepare retained page tensors before mutation. A failed in-place commit
@@ -309,18 +313,24 @@ class StateManager:
         recurrent writes. Publication and proposer feedback follow all writes.
         """
         slots = self._validate_reconstruction(requests, replay, conv_windows, verified_steps, counts)
-        conv = self.recurrent.conv_all
+        full_conv = self.recurrent.conv_all
+        sliced = n_layers is not None and n_layers < full_conv.shape[0]
+        conv = full_conv[:n_layers] if sliced else full_conv
+        conv_w = conv_windows[:n_layers] if sliced else conv_windows
         pages = self._retained_pages(requests, counts)
         # Two aligned rows: Triton specializes kernels on pointer alignment, and a [2, B] row view
         # of counts sits at 4*B bytes, which recompiled the reconstruction per batch size.
-        metadata = torch.zeros((2, (len(slots) + 3) // 4 * 4), dtype=torch.int32, pin_memory=conv.device.type == "cuda")
+        metadata = torch.zeros((2, (len(slots) + 3) // 4 * 4), dtype=torch.int32, pin_memory=full_conv.device.type == "cuda")
         metadata[0, :len(slots)] = torch.tensor(slots, dtype=torch.int32)
         metadata[1, :len(counts)] = torch.tensor(counts, dtype=torch.int32)
-        metadata = metadata.to(conv.device, non_blocking=True)
+        metadata = metadata.to(full_conv.device, non_blocking=True)
         try:
-            replay.run(self.recurrent, metadata[0, :len(slots)], metadata[1, :len(counts)])
+            if sliced:
+                replay.run(self.recurrent, metadata[0, :len(slots)], metadata[1, :len(counts)], n_layers=n_layers)
+            else:
+                replay.run(self.recurrent, metadata[0, :len(slots)], metadata[1, :len(counts)])
             for row, (req, count) in enumerate(zip(requests, counts)):
-                conv[:, req.slot].copy_(conv_windows[:, row, count - 1])
+                conv[:, req.slot].copy_(conv_w[:, row, count - 1])
                 for name, win in (aux_windows or {}).items():
                     self.recurrent.aux[name][req.slot].copy_(win[row, count - 1])
             for req, count, retained in zip(requests, counts, pages):
@@ -406,7 +416,7 @@ class StateManager:
                 attach(req, end)
             req.private[n], req.slot = end, -1
             self.checkpoint(req, n)
-            self.cache.backup((req.prompt_ids + req.output_ids[:-1]), (n,))
+            self.cache.backup((req.prompt_ids + req.output_ids[:-1]), (n,), namespace=getattr(req, "loop_passes", 1))
         self._drop(req)
         req.released = True
 
@@ -452,7 +462,7 @@ class StateManager:
                 depth = node.depth
                 assert req.prefix_len <= depth <= max(req.committed_len, req.prefix_len), "a lock past the request's progress"
                 seq = (req.prompt_ids + req.output_ids)[:depth]
-                assert cache.node_at(seq) is node, "a lock off its request's own path"
+                assert cache.node_at(seq, namespace=getattr(req, "loop_passes", 1)) is node, "a lock off its request's own path"
                 assert torch.equal(req.pages[:depth].cpu(), cache.path_pages(node).cpu()), "a request reads other pages than its lock's"
             if req.pages is not None:
                 shared = depth - req.prefix_len if req.lock is not None else 0

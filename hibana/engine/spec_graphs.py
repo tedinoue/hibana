@@ -53,8 +53,9 @@ class VerifyGraphs:
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
         self._ws = torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
         self.variants = graph_variants(spec.ex)
+        self.depths = getattr(spec.ex, "available_loop_passes", (1,))
         self._st: dict[int, dict] = {}
-        self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
+        self._graphs: dict[tuple[int, str, int], torch.cuda.CUDAGraph] = {}
 
     def _static(self, b: int) -> dict:
         d, s = self.device, self.s_len
@@ -97,32 +98,44 @@ class VerifyGraphs:
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
+    def _ctx_for(self, st: dict, variant: str, passes: int) -> ForwardContext:
+        base = st["ctx_sparse"] if variant == "selecting" else st["ctx"]
+        return dataclasses.replace(base, loop_passes=passes)
+
     def capture(self, log=None) -> None:
         for b in self.sizes:
             st = self._static(b)
             self._st[b] = st
             # dummy plan: each row attends to page 0 plus its own rows (pages 0)
             self._plan(st, [torch.zeros(self.s_len + 1, dtype=torch.int32, device=self.device) for _ in range(b)])
+            first = True
+            for passes in self.depths:
+                for variant in self.variants:
+                    ctx = self._ctx_for(st, variant, passes)
+                    if first:
+                        def warm(ctx=ctx):
+                            self.ex.model.logits(self.ex.model.forward(st["tokens"], ctx)["norm"]).argmax(-1)
 
-            def warm():
-                self.ex.model.logits(self.ex.model.forward(st["tokens"], st["ctx"])["norm"]).argmax(-1)
-
-            def body():
-                out = self.ex.model.forward(st["tokens"], st["ctx"])
-                st["norm"] = out["norm"]
-                st["features"] = out.get("features")
-                logits = self.ex.model.logits(out["norm"])
-                st["argmax"] = logits.argmax(-1)
-                st["logits"] = logits  # materialized by the graph anyway; traces read the target's top-k from it
-            self._graphs[b, "dense"] = graph_set.capture(self._pool, body, warmup=warm)
-            if "selecting" in self.variants:  # the selecting variant writes the same outputs (device acceptance reads them)
-                self._graphs[b, "selecting"] = graph_set.capture(self._pool, lambda: self._sparse_body(st))
+                        def body(ctx=ctx, st=st):
+                            out = self.ex.model.forward(st["tokens"], ctx)
+                            st["norm"] = out["norm"]
+                            st["features"] = out.get("features")
+                            logits = self.ex.model.logits(out["norm"])
+                            st["argmax"] = logits.argmax(-1)
+                            st["logits"] = logits  # materialized by the graph anyway; traces read the target's top-k from it
+                        self._graphs[b, variant, passes] = graph_set.capture(self._pool, body, warmup=warm)
+                        first = False
+                    else:
+                        # Subsequent variants and depths copy into the same static outputs so AcceptGraphs binds once.
+                        self._graphs[b, variant, passes] = graph_set.capture(
+                            self._pool, lambda st=st, ctx=ctx: self._copy_body(st, ctx))
             if log:
-                log(f"  captured {'dense and selecting ' if 'selecting' in self.variants else ''}verify graph for batch {b}")
+                d_note = f" (T={','.join(map(str, self.depths))})" if len(self.depths) > 1 else ""
+                log(f"  captured {'dense and selecting ' if 'selecting' in self.variants else ''}verify graph for batch {b}{d_note}")
 
-    @torch.inference_mode()  # the dense capture's outputs are inference tensors
-    def _sparse_body(self, st: dict) -> None:
-        out = self.ex.model.forward(st["tokens"], st["ctx_sparse"])
+    @torch.inference_mode()  # the first capture's outputs are inference tensors
+    def _copy_body(self, st: dict, ctx: ForwardContext) -> None:
+        out = self.ex.model.forward(st["tokens"], ctx)
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
@@ -134,12 +147,13 @@ class VerifyGraphs:
         return graph_set.pick(self.sizes, b)
 
     def run(self, tokens: torch.Tensor, positions: torch.Tensor, pages: torch.Tensor, slots: torch.Tensor, kv_all: list[torch.Tensor], *, sampled=False,
-            side=None, variant: str = "dense", rope_positions: torch.Tensor | None = None):
+            side=None, variant: str = "dense", rope_positions: torch.Tensor | None = None, loop_passes: int | None = None):
         """Returns (norm rows [b*s, H], argmax or logits [b*s(, V)], ctx, features,
         logits [b*s, V]) for the real rows; padded rows use slot 0, attend to page 0 and write the pool's padding pages.
         The logits view is overwritten by the next replay. `side` is (requests,
         drafts, seqs, draft columns or None) for the model's side inputs; `variant` the graph to replay
         ("selecting": some row past Flash-Next's indexer budget)."""
+        passes = getattr(self.ex, "default_loop_passes", 1) if loop_passes is None else loop_passes
         b = slots.shape[0]
         size = self.pick(b)
         st = self._st[size]
@@ -164,7 +178,7 @@ class VerifyGraphs:
         self._plan(st, list(kv_all) + pad_kv)
         if st["side"] is not None:
             self.ex.extras.fill(st["side"], side[0], side[1], side[2], n, columns=side[3])
-        self._graphs[size, variant].replay()
+        self._graphs[size, variant, passes].replay()
         layers = {lid: value[:n] for lid, value in st["features"].items()} if st["features"] else None
         return st["norm"][:n], st["logits" if sampled else "argmax"][:n], st["ctx"], layers, st["logits"][:n]
 

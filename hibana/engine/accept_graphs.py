@@ -70,8 +70,9 @@ class AcceptGraphs:
         self._decide: dict[int, torch.cuda.CUDAGraph] = {}  # sampled batches: the decision, then the commit graph
         self._commit: dict[int, torch.cuda.CUDAGraph] = {}
         # The writes for the counts either decision graph decided, replayed right behind it: the host reads the counts
-        # and prepares the next round while they run (`round`).
-        self._writes: dict[int, torch.cuda.CUDAGraph] = {}
+        # and prepares the next round while they run (`round`). Keyed by (bucket, loop_passes) to slice active GDN layers.
+        self.depths = getattr(spec.ex, "available_loop_passes", (1,))
+        self._writes: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self.sampled = spec.device.type == "cuda" and spec.proposer.requirements.name == "mtp"  # MTP drafts
         # HIBANA_MTP_SAMPLE: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
         self.q_width = spec.proposer.sample_width if self.sampled and getattr(spec.proposer, "sample", False) else 0
@@ -170,7 +171,7 @@ class AcceptGraphs:
         st["counts"].copy_(counts)
         st["packet"].copy_(torch.cat([st["y"], z, accepted.unsqueeze(1), counts.unsqueeze(1), flags.to(torch.int64)], dim=1))
 
-    def _writes_body(self, b: int, st: dict) -> None:
+    def _writes_body(self, b: int, st: dict, passes: int = 1) -> None:
         """The writes for the decided counts: the committed recurrent state, convolution windows and side state,
         and the proposer's feedback."""
         vst = self.vg._st[b]
@@ -178,14 +179,23 @@ class AcceptGraphs:
         meta, counts = st["meta"], st["counts"]
         pool = self.ex.state_pool
         slots = vst["slots"][:b]
-        self.spec.replay.run(pool, slots, counts.to(torch.int32))
+        n_layers = self.ex.target.gdn_layer_count(passes)
+        sliced = n_layers < pool.conv_all.shape[0]
+        if sliced:
+            self.spec.replay.run(pool, slots, counts.to(torch.int32), n_layers=n_layers)
+        else:
+            self.spec.replay.run(pool, slots, counts.to(torch.int32))
         rows = torch.arange(b, device=self.device)
         # padded rows (count 0) share the dummy slot: they write back what it holds, as the host path leaves it,
         # so the padded verify rows that read it do not change with what earlier rounds padded (Flash-Next's
         # per-tensor activation scale carries the padded rows into the real ones)
         live, last, at = counts > 0, (counts - 1).clamp(min=0), slots.long()
-        conv = self.spec.conv_windows_all[:, rows, last]
-        pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
+        if sliced:
+            conv = self.spec.conv_windows_all[:n_layers, rows, last]
+            pool.conv_all[:n_layers, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:n_layers, at])
+        else:
+            conv = self.spec.conv_windows_all[:, rows, last]
+            pool.conv_all[:, at] = torch.where(live.view(1, b, *[1] * (conv.dim() - 2)), conv, pool.conv_all[:, at])
         for name, win in self.spec.aux_windows.items():
             aux = win[rows, last]
             pool.aux[name][at] = torch.where(live.view(b, *[1] * (aux.dim() - 1)), aux, pool.aux[name][at])
@@ -197,14 +207,16 @@ class AcceptGraphs:
         for b in self.vg.sizes:
             st = self._static(b)
             self._st[b] = st
-            self._graphs[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st))
+            self._graphs[b] = graph_set.capture(self._pool, lambda b=b, st=st: self._counts_body(b, st))
             if self.sampled:
                 st["params"][:, :3] = 1.0  # a valid law for every row while capturing (temperature, top_k, top_p)
-                self._decide[b] = graph_set.capture(self._pool, lambda: self._decide_body(b, st))
-                self._commit[b] = graph_set.capture(self._pool, lambda: self._counts_body(b, st, sampled=True))
-            self._writes[b] = graph_set.capture(self._pool, lambda: self._writes_body(b, st))
+                self._decide[b] = graph_set.capture(self._pool, lambda b=b, st=st: self._decide_body(b, st))
+                self._commit[b] = graph_set.capture(self._pool, lambda b=b, st=st: self._counts_body(b, st, sampled=True))
+            for passes in self.depths:
+                self._writes[b, passes] = graph_set.capture(self._pool, lambda b=b, st=st, p=passes: self._writes_body(b, st, p))
         if log:
-            log(f"  captured device accept graphs: {len(self._graphs)}" + (f" (+{len(self._decide)} sampled)" if self.sampled else ""))
+            d_note = f", {len(self._writes)} write graphs across T={','.join(map(str, self.depths))}" if len(self.depths) > 1 else ""
+            log(f"  captured device accept graphs: {len(self._graphs)}" + (f" (+{len(self._decide)} sampled)" if self.sampled else "") + d_note)
 
     def round(self, batch, y: torch.Tensor, t0: float, t1: float) -> bool:
         """Replace SpecDecoder._accept for an eligible batch: replay, one wait, publish. A sampled batch first
@@ -286,7 +298,7 @@ class AcceptGraphs:
             st["event"].record()
             # The writes queue behind the decision; the host waits for the decision only and publishes, and the next
             # round's drafts queue behind the writes on the same stream, so the GPU does not wait for the host here.
-            self._writes[size].replay()
+            self._writes[size, reqs[0].loop_passes].replay()
             t2 = time.perf_counter()
             spec.waiting()
             st["event"].synchronize()

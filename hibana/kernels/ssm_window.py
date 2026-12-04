@@ -535,9 +535,13 @@ class WindowState:
     def bytes(self):
         return sum(t.numel() * t.element_size() for t in (self.ring_k, self.ring_u, self.ring_g))
 
-    def run(self, pool, slots, counts):
+    def run(self, pool, slots, counts, *, n_layers: int | None = None):
         """Commit counts[i] records of row i into slots[i], on the caller's stream."""
-        window_commit(pool.window.layout, pool.window.all, self.ring_k, self.ring_u, self.ring_g, slots, counts)
+        all_buf = pool.window.all if n_layers is None else pool.window.all[:n_layers]
+        rk = self.ring_k if n_layers is None else self.ring_k[:n_layers]
+        ru = self.ring_u if n_layers is None else self.ring_u[:n_layers]
+        rg = self.ring_g if n_layers is None else self.ring_g[:n_layers]
+        window_commit(pool.window.layout, all_buf, rk, ru, rg, slots, counts)
 
 
 # ---- PyTorch references (tests) ----

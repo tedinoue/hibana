@@ -334,3 +334,90 @@ def test_server_queue_depth_takes_largest_of_profile_two_batches_and_setting():
     assert _queue_depth(16, 4, 0) == 16
     assert _queue_depth(16, 16, 0) == 32
     assert _queue_depth(16, 4, 4096) == 4096
+
+
+def test_mixed_loop_passes_batches_homogeneously_without_starvation():
+    from hibana.engine.sampler import InvalidRequest
+
+    class DualDepthExecutor(FakeExecutor):
+        available_loop_passes = (1, 2)
+        default_loop_passes = 1
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.prefill_depths = []
+            self.decode_depths = []
+            self.can_admit_depths = []
+
+        def validate_request(self, ids, params, media=(), *, loop_passes=None):
+            super().validate_request(ids, params, media)
+            if loop_passes is not None and loop_passes not in self.available_loop_passes:
+                raise InvalidRequest(f"unsupported loop_passes={loop_passes}")
+
+        def can_admit(self, prompt_ids, reserve_tokens=0, *, loop_passes=None):
+            self.can_admit_depths.append(loop_passes)
+            return super().can_admit(prompt_ids, reserve_tokens)
+
+        def prefill_batch(self, chunks):
+            depths = {r.loop_passes for r, _ in chunks}
+            assert len(depths) == 1, f"mixed loop_passes in prefill_batch: {depths}"
+            self.prefill_depths.append((next(iter(depths)), len(chunks)))
+            super().prefill_batch(chunks)
+
+        def decode_step(self, reqs):
+            depths = {r.loop_passes for r in reqs}
+            assert len(depths) == 1, f"mixed loop_passes in decode_step: {depths}"
+            self.decode_depths.append((next(iter(depths)), len(reqs)))
+            super().decode_step(reqs)
+
+    ex = DualDepthExecutor()
+    sched = Scheduler(ex, SchedulerConfig(max_running=6, max_queued=16, chunk_size=1024, prefill_budget=2048, prefill_max_waits=2))
+    with pytest.raises(InvalidRequest):
+        sched.submit([1] * 16, SamplingParams(max_new_tokens=2), loop_passes=3)
+
+    # Interleaved T=1 and T=2 requests, including a long T=2 prompt alongside short T=1 arrivals.
+    long_t2 = sched.submit([2] * 4096, SamplingParams(max_new_tokens=6, ignore_eos=True), loop_passes=2)
+    r_t1_a = sched.submit([1] * 256, SamplingParams(max_new_tokens=6, ignore_eos=True), loop_passes=1)
+    r_t2_b = sched.submit([2] * 256, SamplingParams(max_new_tokens=6, ignore_eos=True), loop_passes=2)
+    r_t1_b = sched.submit([1] * 256, SamplingParams(max_new_tokens=6, ignore_eos=True), loop_passes=1)
+    run(sched, ex)
+    reqs = [long_t2, r_t1_a, r_t2_b, r_t1_b]
+    assert all(r.finished and r.finish_reason == "length" for r in reqs)
+    assert set(ex.can_admit_depths) == {1, 2}
+    # Both depths decoded in batches of 2 once prefilled, and never mixed in one forward.
+    assert (1, 2) in ex.decode_depths and (2, 2) in ex.decode_depths
+    assert len(ex.kv_pool._free) == 200_000 and len(ex.state_pool._free) == 8
+
+    # Cross-depth memory pressure retracts the newest arrival overall, even if the other depth hit MemoryError.
+    tight = DualDepthExecutor(pages=64 + 64 + 20)
+    sched2 = Scheduler(tight, SchedulerConfig(max_running=4, chunk_size=256, reserve_tokens=8))
+    older_t1 = sched2.submit([1] * 64, SamplingParams(max_new_tokens=16, ignore_eos=True), loop_passes=1)
+    newer_t2 = sched2.submit([2] * 64, SamplingParams(max_new_tokens=16, ignore_eos=True), loop_passes=2)
+    run(sched2, tight)
+    assert older_t1.finished and newer_t2.finished
+    assert sched2.metrics.retractions >= 1
+    assert len(tight.kv_pool._free) == 64 + 64 + 20 and len(tight.state_pool._free) == 8
+
+
+def test_executor_guards_loop_passes_validation_and_homogeneity():
+    from hibana.engine.executor import Executor
+    from hibana.engine.sampler import InvalidRequest
+
+    ex = Executor.__new__(Executor)
+    ex.target = DEFAULT_TARGET
+    ex.model = None
+    ex.max_batch = 4
+    ex.max_context = 1024
+    ex.spec = None
+    ex.vision = None
+    ex.mrope = False
+    ex.kv_pool = type("P", (), {"num_pages": 2048})()
+    assert ex.available_loop_passes == (1,) and ex.default_loop_passes == 1
+    with pytest.raises(InvalidRequest):
+        ex.validate_request([1, 2, 3], SamplingParams(max_new_tokens=2), loop_passes=2)
+    r1 = Request(prompt_ids=[1, 2, 3], params=SamplingParams(max_new_tokens=2), loop_passes=1)
+    r2 = Request(prompt_ids=[1, 2, 3], params=SamplingParams(max_new_tokens=2), loop_passes=2)
+    with pytest.raises(ValueError, match="homogeneous loop_passes"):
+        ex._prepare_prefill([(r1, 3), (r2, 3)])
+    with pytest.raises(ValueError, match="homogeneous loop_passes"):
+        ex.decode_step([r1, r2])

@@ -498,6 +498,9 @@ class SpecDecoder:
                      limits=None if batch.sampled else limits)
 
     def verify(self, batch: Verification) -> None:
+        passes = batch.requests[0].loop_passes
+        if any(r.loop_passes != passes for r in batch.requests):
+            raise ValueError("verify requires homogeneous loop_passes")
         if batch.ragged is not None:
             return self._verify_ragged(batch)
         b_sz, k = batch.proposal.tokens.shape
@@ -509,7 +512,8 @@ class SpecDecoder:
             norm_rows, z_flat, ctx, layers, logits = graphs.run(batch.tokens, batch.positions, batch.pages,
                                                                batch.slots, batch.kv_pages, sampled=batch.sampled,
                                                                rope_positions=batch.rope_positions,
-                                                               side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns), variant=variant)
+                                                               side=(batch.requests, batch.proposal.tokens, seqs, batch.proposal.columns),
+                                                               variant=variant, loop_passes=passes)
             constrained = self._constrain(batch, logits)
             think_masked = think_close.verify(logits, batch.requests, batch.proposal.tokens, batch.tokens,
                                               getattr(self.ex, "_think_nl", None), getattr(self.ex, "_think_decode", None), fence=getattr(self.ex, "_think_fence", None), bt=getattr(self.ex, "_think_bt", None), dq=getattr(self.ex, "_think_dq", None))
@@ -606,6 +610,9 @@ class SpecDecoder:
         """Plan the eager verification attention wrapper."""
         b_sz, k = batch.proposal.tokens.shape
         s_len, d = k + 1, self.device
+        passes = batch.requests[0].loop_passes
+        if any(r.loop_passes != passes for r in batch.requests):
+            raise ValueError("verify requires homogeneous loop_passes")
         cu_host = torch.arange(0, b_sz * s_len + 1, s_len, dtype=torch.int32)
         ctx = ForwardContext(
             feature_request=self.proposer.requirements.features,
@@ -616,6 +623,7 @@ class SpecDecoder:
             verify_steps=s_len, verify_scratch=torch.arange(b_sz, dtype=torch.int32, device=d), inter_ssm=self.inter_ssm,
             verify_replay=self.replay.layer_inputs if self.replay is not None else {},
             verify_conv_windows=self.conv_windows, verify_aux_windows=self.aux_windows,
+            loop_passes=passes,
         )
         if getattr(self.ex, "extras", None) is not None:
             ctx.extras = self.ex.extras.for_verify(batch.requests, batch.proposal.tokens,
@@ -757,18 +765,21 @@ class SpecDecoder:
             torch.cuda.synchronize()
             t_accepted = time.perf_counter()
         replay = getattr(self, "replay", None)
+        n_layers = (ex.target.gdn_layer_count(reqs[0].loop_passes)
+                    if len(getattr(ex, "available_loop_passes", (1,))) > 1 else None)
         if replay is not None:
             # StateManager validates every stop-truncated count before one
             # upload/kernel updates the private committed slots directly.
             ex.state.commit_reconstructed(reqs, [len(o) for o in outputs], replay, self.conv_windows_all, aux_windows=self.aux_windows,
-                                          verified_steps=s_len)
+                                          verified_steps=s_len, n_layers=n_layers)
         for i, (r, emitted) in enumerate(zip(reqs, outputs)):
             a, count = acc[i], len(emitted)
             # The last emitted token is still unprocessed. Commit exactly the
             # inputs that produced the visible outputs, including early stops.
             if replay is None:
-                ex.state.commit(r, count, ssm=self.inter_ssm_all[:, i, count - 1],
-                                conv=self.conv_windows_all[:, i, count - 1],
+                ssm_row = self.inter_ssm_all[:n_layers, i, count - 1] if n_layers is not None else self.inter_ssm_all[:, i, count - 1]
+                conv_row = self.conv_windows_all[:n_layers, i, count - 1] if n_layers is not None else self.conv_windows_all[:, i, count - 1]
+                ex.state.commit(r, count, ssm=ssm_row, conv=conv_row,
                                 aux={name: win[i, count - 1] for name, win in self.aux_windows.items()})
             emitted = _apply_think_guard(r, emitted)
             outputs[i] = emitted

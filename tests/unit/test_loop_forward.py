@@ -184,3 +184,40 @@ def test_loop_cd_runs_before_coda_and_breaks_fusion(monkeypatch):
     m._looped_forward(torch.zeros(1), None, ctx, {})
     cd = [e for e in log if e[0] == "loop_cd"]
     assert len(cd) == 1 and cd[0][3] == 32.0
+
+
+def test_dual_depth_forward_dispatches_on_ctx_loop_passes_and_gdn_layer_count(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(fm, "fk", NS(stream_mean=lambda hyper, hc, h: ("mean", hyper.item())))
+    log = []
+    m = _forward_model(3, log)
+    m.plans = {p: visit_plan(48, (16, 32, p)) for p in (2, 3)}
+    m.available_loop_passes = (1, 2, 3)
+    # Give coda view 32 a distinct tag so we verify T=1 uses clean self.layers[32] while T>1 uses visit_layers[32].
+    coda32 = visit_view(m.layers[32], 32)
+    coda32.mixer.layer_id = 3200
+    m.visit_layers[32] = coda32
+
+    for passes, expected_extra, expected_l32 in ((1, 0, 32), (2, 16, 3200), (3, 32, 3200)):
+        log.clear()
+        ctx = NS(mode="decode", media_rows=None, positions=torch.zeros(2, dtype=torch.long),
+                 feature_request=NS(layers=set()), loop_passes=passes)
+        m.forward(torch.tensor([1, 2]), ctx)
+        layer_events = [e for e in log if e[0] == "layer"]
+        assert len(layer_events) == 48 + expected_extra
+        l32_vids = [e[2] for e in layer_events if e[1] == 32]
+        assert l32_vids == [expected_l32]
+        assert len([e for e in log if e[0] == "entry"]) == max(0, passes - 1)
+
+    bad_ctx = NS(mode="decode", media_rows=None, positions=torch.zeros(2, dtype=torch.long),
+                 feature_request=NS(layers=set()), loop_passes=4)
+    with pytest.raises(ValueError, match="exceeds loaded max"):
+        m.forward(torch.tensor([1, 2]), bad_ctx)
+
+    # Active GDN layer counts per depth: 36 base + 12 per extra core pass.
+    t2 = dataclasses.replace(FLASHNEXT, loop=(16, 32, 2))
+    t3 = dataclasses.replace(FLASHNEXT, loop=(16, 32, 3))
+    assert FLASHNEXT.gdn_layer_count(1) == 36
+    assert (t2.gdn_layer_count(1), t2.gdn_layer_count(2)) == (36, 48)
+    assert (t3.gdn_layer_count(1), t3.gdn_layer_count(2), t3.gdn_layer_count(3)) == (36, 48, 60)

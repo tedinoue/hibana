@@ -87,11 +87,16 @@ class AcceptedState:
     def bytes(self):
         return sum(t.numel() * t.element_size() for t in (self.raw_k, self.raw_v, self.gates, self.betas))
 
-    def run(self, pool, slots, counts):
+    def run(self, pool, slots, counts, *, n_layers: int | None = None):
         """Write only StateManager-authorized committed slots, on the caller's stream, with the arithmetic of the verify
         recurrence that filled the ring (`model/gdn.py`: the CUDA kernel where the model uses it)."""
+        ssm = pool.ssm_all if n_layers is None else pool.ssm_all[:n_layers]
+        raw_k = self.raw_k if n_layers is None else self.raw_k[:n_layers]
+        raw_v = self.raw_v if n_layers is None else self.raw_v[:n_layers]
+        gates = self.gates if n_layers is None else self.gates[:n_layers]
+        betas = self.betas if n_layers is None else self.betas[:n_layers]
         from hibana.kernels import gdn_verify
-        if self.cuda and gdn_verify.supports(self.raw_k, self.raw_v, pool.ssm_all):
-            gdn_verify.commit(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)
+        if self.cuda and gdn_verify.supports(raw_k, raw_v, ssm):
+            gdn_verify.commit(ssm, raw_k, raw_v, gates, betas, slots, counts)
         else:
-            reconstruct(pool.ssm_all, self.raw_k, self.raw_v, self.gates, self.betas, slots, counts)
+            reconstruct(ssm, raw_k, raw_v, gates, betas, slots, counts)

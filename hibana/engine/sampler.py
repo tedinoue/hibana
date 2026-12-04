@@ -46,6 +46,8 @@ class SamplingParams:
     # unknown, e.g. a raw /generate prompt). The prefix cache snapshots there, rounded down to the prefill forward's
     # 64-token grid (`Executor._checkpoint_positions`): a conversation's next turn keeps the messages before its last.
     message_boundary: int = 0
+    # Optional per-request think-guard override (None: follow server HIBANA_THINK_GUARD; False: disable guard and bias).
+    think_guard: bool | None = None
 
     def validate(self) -> None:
         if type(self.max_new_tokens) is not int or self.max_new_tokens < 1:
@@ -72,6 +74,8 @@ class SamplingParams:
             raise InvalidRequest("accept_soft must be a finite number >= 0")
         if type(self.message_boundary) is not int or self.message_boundary < 0:
             raise InvalidRequest("message_boundary must be an integer >= 0")
+        if self.think_guard is not None and type(self.think_guard) is not bool:
+            raise InvalidRequest("think_guard must be a boolean")
 
     @property
     def greedy(self) -> bool:

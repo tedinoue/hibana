@@ -20,7 +20,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request as HttpRequest
+from fastapi import FastAPI, HTTPException, Request as HttpRequest, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from jinja2 import TemplateError
 
@@ -30,6 +30,7 @@ from hibana.distributed import get_tp_info
 from hibana.api import media
 from hibana.api import messages as messages_api
 from hibana.api import refusal_guard
+from hibana.api import router as loop_router
 from hibana.api.chat_template import ChatTemplate
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.reasoning import ReasoningParser
@@ -119,6 +120,12 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     MODEL_ID = describe.get("model_path", targets.DEFAULT_TARGET.model_id)  # the served checkpoint id
     from hibana.engine.config import current
     response_model = current().model_alias or MODEL_ID  # the name the server reports: HIBANA_MODEL_ALIAS, else the checkpoint id
+    sched_ex = getattr(getattr(engine, "sched", None), "ex", None)
+    available_passes = tuple(getattr(sched_ex, "available_loop_passes", (1,)))
+    default_passes = int(getattr(sched_ex, "default_loop_passes", available_passes[-1]))
+    target_name = str(describe.get("target") or getattr(getattr(sched_ex, "target", None), "name", "") or "")
+    router_mode = current().loop_router
+    pass_loop_arg = isinstance(engine, EngineLoop) or len(available_passes) > 1
     markers = media.Markers(tok, vision) if vision is not None else None
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
 
@@ -196,6 +203,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 "completion_tokens": len(req.output_ids),
                 "cached_tokens": req.prefix_len,
                 "finish_reason": reason or req.finish_reason or None,
+                "loop_passes": getattr(req, "loop_passes", 1),
             })
             if req.media:
                 stats["images"] = len(req.media)
@@ -276,8 +284,35 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         ids, at, prompt_media = media.expand(ids, at, images, vision) if images else (ids, at, ())
         return ids, thinking and rendered.rstrip().endswith("<think>"), at, prompt_media
 
-    async def _submit(ids: list[int], params, prompt_media: tuple = ()) -> Ticket:
+    def _is_agentic(tools, messages) -> bool:
+        return bool(tools) or any(
+            isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
+            for m in (messages or ())
+        )
+
+    def _route(body: dict, params, http: HttpRequest | None, *, chat: bool = False,
+               enable_thinking: bool = True, has_tools: bool = False):
+        params, decision = loop_router.resolve(
+            body, params,
+            available=available_passes,
+            default_passes=default_passes,
+            router_mode=router_mode,
+            target_name=target_name,
+            response_model=response_model,
+            chat=chat,
+            enable_thinking=enable_thinking,
+            has_tools=has_tools,
+        )
+        stats = getattr(getattr(http, "state", None), "log", None)
+        if stats is not None:
+            stats["loop_passes"] = decision.loop_passes
+            stats["route_rule"] = decision.rule
+        return params, decision, loop_router.route_headers(decision, params)
+
+    async def _submit(ids: list[int], params, prompt_media: tuple = (), *, loop_passes: int | None = None) -> Ticket:
         try:
+            if pass_loop_arg:
+                return await engine.submit(ids, params, prompt_media, loop_passes=loop_passes)
             return await engine.submit(ids, params, prompt_media)
         except QueueFull as exc:
             raise HTTPException(429, str(exc))
@@ -337,9 +372,12 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [{"id": response_model, "object": "model", "owned_by": "hibana",
-                                          "root": MODEL_ID,
-                                          "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}]}
+        max_len = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
+        ids = [response_model, *loop_router.model_aliases(target_name, available_passes, response_model)]
+        return {"object": "list", "data": [
+            {"id": mid, "object": "model", "owned_by": "hibana", "root": MODEL_ID, "max_model_len": max_len}
+            for mid in ids
+        ]}
 
     @app.get("/get_server_info")
     @app.get("/describe")
@@ -351,6 +389,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         info["messages_api"] = dict(messages_stats)
         info["constrained"] = dict(constrained_stats)
         info["refusal_guard"] = dict(guard_stats)
+        info["router"] = {
+            "mode": router_mode,
+            "available_loop_passes": list(available_passes),
+            "aliases": loop_router.model_aliases(target_name, available_passes, response_model),
+        }
         return info
 
     @app.get("/metrics")
@@ -374,7 +417,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     # ---- /generate (SGLang style) ----
     @app.post("/generate")
-    async def generate(body: dict, http: HttpRequest):
+    async def generate(body: dict, http: HttpRequest, response: Response):
         if body.get("input_ids") is not None:
             ids = body["input_ids"]
         else:
@@ -384,11 +427,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if not ids:
             raise HTTPException(400, "empty prompt")
         params = _sampling_from(body, max_default=128)
+        params, decision, route_hdrs = _route(body, params, http, chat=False)
         stop = _stops(body)
-        try:
-            ticket = await engine.submit(ids, params)
-        except QueueFull as exc:
-            raise HTTPException(429, str(exc))
+        ticket = await _submit(ids, params, loop_passes=decision.loop_passes)
         t0 = time.perf_counter()
 
         def meta(n_out: int, reason: str | None) -> dict:
@@ -437,13 +478,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                     if finished:
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream", headers=route_hdrs)
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
+        response.headers.update(route_hdrs)
         return {"text": text, "output_ids": out, "meta_info": meta(len(out), reason)}
 
     # ---- OpenAI completions ----
     @app.post("/v1/completions")
-    async def completions(body: dict, http: HttpRequest):
+    async def completions(body: dict, http: HttpRequest, response: Response):
         prompt = body.get("prompt", "")
         if isinstance(prompt, str):
             ids = tok.encode(prompt)
@@ -452,11 +494,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         else:
             raise InvalidRequest("prompt must be a string or one token ID list")
         params = _sampling_from(body, max_default=16)
+        params, decision, route_hdrs = _route(body, params, http, chat=False)
         stop = _stops(body)
-        try:
-            ticket = await engine.submit(ids, params)
-        except QueueFull as exc:
-            raise HTTPException(429, str(exc))
+        ticket = await _submit(ids, params, loop_passes=decision.loop_passes)
         cid = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -503,17 +543,18 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield f"data: {json.dumps({'id': cid, 'object': 'text_completion', 'created': created, 'model': response_model, 'choices': [], 'usage': usage(len(out))})}\n\n"
                         break
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream", headers=route_hdrs)
         out, text, reason = await _collect(ticket, Detokenizer(tok, stop), http)
         choice = {"index": 0, "text": text, "finish_reason": reason}
         if return_token_ids:
             choice.update(token_ids=out, prompt_token_ids=ids)
+        response.headers.update(route_hdrs)
         return {"id": cid, "object": "text_completion", "created": created, "model": response_model,
                 "choices": [choice], "usage": usage(len(out))}
 
     # ---- OpenAI chat ----
     @app.post("/v1/chat/completions")
-    async def chat(body: dict, http: HttpRequest):
+    async def chat(body: dict, http: HttpRequest, response: Response):
         spec = _output_spec(body)
         messages = body.get("messages") or []
         if not messages:
@@ -534,6 +575,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             # thinking looped to max_tokens in its runs.
             body = {**body, "temperature": 1.0}
         params = _sampling_from(body, max_default=max(1, limit - len(ids)))
+        params, decision, route_hdrs = _route(body, params, http, chat=True, enable_thinking=thinking, has_tools=_is_agentic(tools, messages))
         params.message_boundary = boundary
         if spec is not None:
             params.constraint = await asyncio.to_thread(_constraint, spec, tools, in_reasoning)
@@ -544,8 +586,9 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         if n > 1:
             if body.get("stream"):
                 raise InvalidRequest("n > 1 requires stream: false")
-            return await _chat_choices(ids, params, stop, in_reasoning, tools, n, http, prompt_media)
-        ticket = await _submit(ids, params, prompt_media)
+            response.headers.update(route_hdrs)
+            return await _chat_choices(ids, params, stop, in_reasoning, tools, n, http, prompt_media, loop_passes=decision.loop_passes)
+        ticket = await _submit(ids, params, prompt_media, loop_passes=decision.loop_passes)
         cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
@@ -582,7 +625,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 except EngineUnavailable:
                     yield 'data: {"error": {"message": "engine unavailable", "type": "server_error"}}\n\n'
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream", headers=route_hdrs)
 
         out, text, reason = await _collect(ticket, chat_detok(stop), http)
         reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
@@ -593,6 +636,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             message["tool_calls"] = calls
             reason = "tool_calls"
         reasoning_tokens = len(tok.encode(reasoning)) if reasoning else 0
+        response.headers.update(route_hdrs)
         return {"id": cid, "object": "chat.completion", "created": created, "model": response_model,
                 "choices": [{"index": 0, "message": message, "finish_reason": reason}],
                 "usage": usage(len(out), reasoning_tokens)}
@@ -611,16 +655,16 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         return {"id": cid, "object": "chat.completion", "created": created, "model": response_model,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}], "usage": usage}
 
-    async def _chat_choices(ids, params, stop, in_reasoning, tools, n, http, prompt_media=()):
+    async def _chat_choices(ids, params, stop, in_reasoning, tools, n, http, prompt_media=(), *, loop_passes: int | None = None):
         """n choices from one prefill. A one-token primer prefills the prompt
         and, when the engine reaps it at the start of its next step, publishes
         it to the prefix cache; the n samples are admitted after that reap, so
         each resumes from the cached prompt (at most 64 tokens re-prefilled)
         and they decode side by side. Seeds are seed + i when a seed is given."""
-        primer = await _submit(ids, dataclasses.replace(params, max_new_tokens=1, trace=False, seed=None), prompt_media)
+        primer = await _submit(ids, dataclasses.replace(params, max_new_tokens=1, trace=False, seed=None), prompt_media, loop_passes=loop_passes)
         await _collect(primer, Detokenizer(tok, []), http)
         base = params.seed
-        tickets = [await _submit(ids, dataclasses.replace(params, seed=None if base is None else base + i), prompt_media)
+        tickets = [await _submit(ids, dataclasses.replace(params, seed=None if base is None else base + i), prompt_media, loop_passes=loop_passes)
                    for i in range(n)]
         results = await asyncio.gather(*[_collect(t, chat_detok(stop), http) for t in tickets])
         choices, completion, reasoning_total = [], 0, 0
@@ -705,19 +749,21 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise InvalidRequest(f"prompt is too long: {len(ids)} tokens > {limit - 1} maximum")
         if isinstance(max_tokens, (int, float)) and not isinstance(max_tokens, bool):
             max_tokens = min(max_tokens, limit - len(ids))  # clients size max_tokens for a larger window
-        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft") if k in body}
+        sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "trace", "accept_top_k", "accept_margin", "accept_soft", "think_guard") if k in body}
         # Anthropic's default temperature. top_p 0.95 and top_k 20 are Hibana's defaults, not every checkpoint's
         # generation_config: the fused sampled verify needs a top_k. Claude Code sends no sampling fields; greedy
         # thinking looped to max_tokens in its sessions.
         sampling.setdefault("temperature", 1.0)
         params = _sampling_from({**sampling, "max_tokens": max_tokens})
+        effective_thinking = req.thinking if req.thinking is not None else _template_kwargs(body)[1]
+        params, decision, route_hdrs = _route(body, params, http, chat=True, enable_thinking=effective_thinking, has_tools=_is_agentic(tools, req.messages))
         params.message_boundary = boundary
         if forced is not None:
             if not tools:
                 raise InvalidRequest("a tool_choice that requires a call needs tools")
             params.constraint = await asyncio.to_thread(_constraint, forced, tools, in_reasoning)
         stop = _stops({"stop": body.get("stop_sequences")})
-        ticket = await _submit(ids, params, prompt_media)
+        ticket = await _submit(ids, params, prompt_media, loop_passes=decision.loop_passes)
         mid = messages_api.new_id("msg")
 
         def usage(n_out: int) -> dict:
@@ -752,14 +798,15 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                             yield sse("message_stop", {"type": "message_stop"})
                 except EngineUnavailable:
                     yield sse("error", messages_api.error_body("overloaded_error", "engine unavailable"))
-            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream")
+            return StreamingResponse(_stream(events(), ticket, http), media_type="text/event-stream", headers=route_hdrs)
 
         out, text, reason = await _collect(ticket, detok, http)
         reasoning, content, calls = _split_chat(text, _think_marks(tok, out), in_reasoning, tools, chat_format)
         stop_reason, stop_sequence = messages_api.stop_reason("tool_calls" if calls else reason, detok.stop_hit)
-        return {"id": mid, "type": "message", "role": "assistant", "model": model,
-                "content": messages_api.content_blocks(reasoning, content, calls),
-                "stop_reason": stop_reason, "stop_sequence": stop_sequence, "usage": usage(len(out))}
+        return JSONResponse({"id": mid, "type": "message", "role": "assistant", "model": model,
+                             "content": messages_api.content_blocks(reasoning, content, calls),
+                             "stop_reason": stop_reason, "stop_sequence": stop_sequence, "usage": usage(len(out))},
+                            headers=route_hdrs)
 
     def _messages_stopped(body: dict, model: str, text: str):
         """A Messages turn the server ends itself (the refusal guard): one text block, end_turn, no generation."""

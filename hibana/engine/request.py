@@ -26,6 +26,7 @@ class Request(RequestState):
     prompt_ids: list[int]
     params: SamplingParams
     request_id: int = 0
+    loop_passes: int = 1  # core loop depth (1: base model; >1: looped core passes)
     media: tuple = ()  # the prompt's images (engine/media.Image), whose placeholder ids are in prompt_ids
     rope: object = None  # engine/mrope.RopeLayout of `media` on an M-RoPE target, else None (rope position = index)
     state: State = State.QUEUED

@@ -150,6 +150,16 @@ class Target:
     def gdn_layer_ids(self) -> list[int]:
         return [i for i, t in enumerate(self.visit_types) if t == "linear_attention"]
 
+    def gdn_layer_count(self, passes: int | None = None) -> int:
+        """Active GDN visits at `passes` (every visit when None). Base layers sit first, then each extra pass in order."""
+        start, end, max_passes = self.loop
+        p = max_passes if passes is None else passes
+        if p >= max_passes:
+            return len(self.gdn_layer_ids)
+        base = sum(t == "linear_attention" for t in self.layer_types)
+        core = sum(t == "linear_attention" for t in self.layer_types[start:end])
+        return base + core * (p - 1)
+
     @property
     def context_length(self) -> int:
         return self.profile.max_context

@@ -128,7 +128,7 @@ class RadixCache:
         self.kv_pool = kv_pool
         self.state_pool = state_pool
         self.device = device
-        self.root = Node(key=[], pages=torch.empty(0, dtype=torch.int32, device=device), parent=None)
+        self.roots: dict[int, Node] = {1: Node(key=[], pages=torch.empty(0, dtype=torch.int32, device=device), parent=None)}
         self._locks: dict[TreeLock, None] = {}  # every live lock, in the order taken
         # The evictable totals and candidates (dicts as ordered sets: every rank iterates them alike).
         self._evictable_tokens = 0  # L1 KV tokens with lock_ref == 0 (the rest of `cached_tokens` is protected)
@@ -148,15 +148,29 @@ class RadixCache:
         self.ssd = None  # optional SsdTier (`ssd.py`): with one, eviction can demote leaves instead of deleting them
         self.ssd_nodes = self.ssd_evictions = self.demotions = self.promotions = 0
 
+    @property
+    def root(self) -> Node:
+        return self.roots[1]
+
+    def _root(self, namespace: int = 1) -> Node:
+        node = self.roots.get(namespace)
+        if node is None:
+            node = Node(key=[], pages=torch.empty(0, dtype=torch.int32, device=self.device), parent=None)
+            self.roots[namespace] = node
+        return node
+
     # ---- lookup ----
-    def match(self, ids: list[int], *, touch: bool = True) -> Match:
+    def match(self, ids: list[int], *, touch: bool = True, namespace: int = 1) -> Match:
         """The deepest snapshot on ids' path. With `touch` (an admission resuming there), the path's nodes count as
         used for KV recency, and the matched snapshot as resumed from (`Snapshot.last_access`; no longer spare); nodes
         walked past keep their snapshots' recency."""
         if self.flushing:
             self.misses += int(touch)
             return Match(0, self.root.pages, None, None, 0)
-        node = self.root
+        node = self.roots.get(namespace)
+        if node is None:
+            self.misses += int(touch)
+            return Match(0, self.root.pages, None, None, 0)
         pos = 0
         best_node, best_len = None, 0
         path: list[Node] = []
@@ -195,9 +209,12 @@ class RadixCache:
             self.hits += 1
         return Match(best_len, pages, best_node.snapshot, best_node, raw, branching)
 
-    def node_at(self, ids: list[int]) -> Node | None:
+    def node_at(self, ids: list[int], *, namespace: int = 1) -> Node | None:
         """The node whose path from the root is exactly ids, or None."""
-        node, pos = self.root, 0
+        node = self.roots.get(namespace)
+        if node is None:
+            return None
+        pos = 0
         while pos < len(ids):
             child = node.children.get(ids[pos])
             if child is None or ids[pos:pos + len(child.key)] != child.key:
@@ -214,7 +231,7 @@ class RadixCache:
             node = node.parent
         return torch.cat(parts[::-1]) if parts else node.pages
 
-    def ssd_match(self, ids: list[int], l1_len: int, block: int, pending: bool = False) -> SsdHit | None:
+    def ssd_match(self, ids: list[int], l1_len: int, block: int, pending: bool = False, *, namespace: int = 1) -> SsdHit | None:
         """The deepest resume point on the SSD past `l1_len`: the end of a node
         with a ready tail, every KV block covering [l1_len, that end) ready
         (the tail holds the last partial block). None when there is none.
@@ -224,7 +241,10 @@ class RadixCache:
         usable = (lambda ref: ref is not None and (ref.ready or ref.nbytes >= 0)) if pending else (lambda ref: ref is not None and ref.ready)
         if self.flushing:
             return None
-        node, pos, path, refs, best, resident = self.root, 0, [], {}, None, 0
+        root = self.roots.get(namespace)
+        if root is None:
+            return None
+        node, pos, path, refs, best, resident = root, 0, [], {}, None, 0
         start = cursor = -1  # the KV to read starts past `start`; every block ending before `cursor` is usable
         while pos < len(ids):
             child = node.children.get(ids[pos])
@@ -253,26 +273,26 @@ class RadixCache:
         return SsdHit(pos, path[:k], needed, tail, start)
 
     # ---- SSD tier (no-ops without one) ----
-    def restore(self, ids: list[int], reserve: int = 0) -> int:
+    def restore(self, ids: list[int], reserve: int = 0, *, namespace: int = 1) -> int:
         """Bring a stored prefix back into L1 before it is matched, if the rest of ids and `reserve` more pages
         fit too; returns the tokens restored."""
-        return self.ssd.restore(self, ids, reserve) if self.ssd is not None else 0
+        return self.ssd.restore(self, ids, reserve) if self.ssd is not None and namespace == 1 else 0
 
-    def restore_async(self, ids: list[int], reserve: int = 0) -> bool:
+    def restore_async(self, ids: list[int], reserve: int = 0, *, namespace: int = 1) -> bool:
         """The queue head's prefetch (`StateManager.prefetch`): False while a restore for ids (or another one) is still
         reading, True when ids can be matched now. A restore that landed locks its node until `release(ids)`."""
-        if self.ssd is None:
+        if self.ssd is None or namespace != 1:
             return True
         return self.ssd.restore_async(self, ids, reserve)
 
-    def release(self, ids: list[int]) -> None:
+    def release(self, ids: list[int], *, namespace: int = 1) -> None:
         """The request a landed restore locked its node for has its own lock there now, or is gone: the restore
         unlocks."""
-        if self.ssd is not None:
+        if self.ssd is not None and namespace == 1:
             self.ssd.release(self, ids)
 
-    def backup(self, ids: list[int], resume_points: tuple[int, ...] = ()) -> None:
-        if self.ssd is not None:
+    def backup(self, ids: list[int], resume_points: tuple[int, ...] = (), *, namespace: int = 1) -> None:
+        if self.ssd is not None and namespace == 1:
             self.ssd.backup(self, ids, resume_points)
 
     def step(self, prefilling: bool = False) -> None:
@@ -285,7 +305,7 @@ class RadixCache:
     def lock(self, node: Node | None, *, owner) -> TreeLock | None:
         """Keep node's snapshot and its whole path's KV for `owner` (a request, an SSD restore job, or "probe") until
         `unlock`. None on no node (nothing matched): nothing to keep."""
-        if node is None or node is self.root:
+        if node is None or node.parent is None:
             return None
         lock = TreeLock(node, owner)
         self.inc_lock_ref(node)
@@ -322,7 +342,7 @@ class RadixCache:
             del self.evictable_snapshots[node]
             self._protected_snapshots += 1
         node.state_lock_ref += 1
-        while node is not self.root:
+        while node.parent is not None:
             if node.lock_ref == 0:
                 if node.in_l1:
                     self._evictable_tokens -= len(node.key)
@@ -336,7 +356,7 @@ class RadixCache:
         if node.state_lock_ref == 0 and node.snapshot is not None:
             self.evictable_snapshots[node] = None
             self._protected_snapshots -= 1
-        while node is not self.root:
+        while node.parent is not None:
             node.lock_ref -= 1
             assert node.lock_ref >= 0, "unbalanced lock"
             if node.lock_ref == 0:
@@ -367,7 +387,7 @@ class RadixCache:
 
     def _update_leaf(self, node: Node) -> None:
         """Keep node's place in `evictable_leaves` exact after its lock_ref, residency or children changed."""
-        if (node is not self.root and node.in_l1 and node.lock_ref == 0
+        if (node.parent is not None and node.in_l1 and node.lock_ref == 0
                 and not any(c.in_l1 for c in node.children.values())):
             self.evictable_leaves[node] = None
         else:
@@ -418,7 +438,8 @@ class RadixCache:
         snap.auxiliary = {}
 
     # ---- insertion ----
-    def insert(self, ids: list[int], pages: torch.Tensor, snapshots: Iterable[Snapshot] = (), page_ids: list[int] | None = None) -> int:
+    def insert(self, ids: list[int], pages: torch.Tensor, snapshots: Iterable[Snapshot] = (),
+               page_ids: list[int] | None = None, *, namespace: int = 1) -> int:
         """Insert a full sequence. `pages` are its KV pages (the cache owns the ones it keeps); each of `snapshots`
         (owned by the cache from now on, with its slot and drafter metadata) forces a node boundary at its position.
         A snapshot at a node that has one already is a duplicate: the tree keeps its own, spare only if both are and
@@ -431,7 +452,7 @@ class RadixCache:
         assert not self.flushing, "cannot insert while an active prefix is being flushed"
         snaps = {s.position: s for s in snapshots}
         assert all(0 < p <= len(ids) for p in snaps), "a snapshot inside the inserted sequence"
-        node = self.root
+        node = self._root(namespace)
         pos = 0
         boundaries = sorted(snaps)
         new_start = None
@@ -491,11 +512,11 @@ class RadixCache:
             new_start = len(ids)
         return new_start
 
-    def insert_ssd_path(self, ids: list[int], blocks: dict[int, SsdRef], tail: SsdRef) -> None:
+    def insert_ssd_path(self, ids: list[int], blocks: dict[int, SsdRef], tail: SsdRef, *, namespace: int = 1) -> None:
         """Record a stored prefix at startup: add the path for ids (new nodes
         SSD-only), put each block ref on the node holding the block's last
         token and the tail on the node ending at len(ids)."""
-        node, pos, path = self.root, 0, []
+        node, pos, path = self._root(namespace), 0, []
         while pos < len(ids):
             child = node.children.get(ids[pos])
             if child is None:
@@ -516,7 +537,7 @@ class RadixCache:
                 if start < end <= start + len(n.key):
                     n.blocks.setdefault(end, ref)
                     break
-        if node is not self.root and node.tail is None:
+        if node.parent is not None and node.tail is None:
             node.tail = tail
 
     def _split(self, node: Node, n: int) -> Node:
@@ -611,7 +632,7 @@ class RadixCache:
         """Free dead KV from `node` up its path: each dead node (`_dead`) goes, with any stored blocks of its own, and
         its parent is looked at next. Called after every removal, snapshot eviction, demotion, unlock and SSD tail
         loss."""
-        while node is not None and node is not self.root and node.parent is not None and self._dead(node):
+        while node is not None and node.parent is not None and self._dead(node):
             parent = node.parent
             if parent.children.get(node.key[0]) is not node:
                 return  # already gone
@@ -660,9 +681,9 @@ class RadixCache:
         self.evictions += int(evicted)
 
     def _walk(self, l1_only: bool = False):
-        """Every node below the root, depth first. With `l1_only`, only the nodes in L1, in the same order: L1 is
+        """Every node below the roots, depth first. With `l1_only`, only the nodes in L1, in the same order: L1 is
         prefix-closed, so no L1 node sits below an SSD-only one."""
-        stack = [c for c in self.root.children.values() if c.in_l1 or not l1_only]
+        stack = [c for r in self.roots.values() for c in r.children.values() if c.in_l1 or not l1_only]
         while stack:
             n = stack.pop()
             stack.extend(c for c in n.children.values() if c.in_l1 or not l1_only)
@@ -703,7 +724,7 @@ class RadixCache:
 
     def _drop_ssd_only(self) -> None:
         """Unlink every SSD-only subtree (a flush)."""
-        stack = [self.root]
+        stack = list(self.roots.values())
         while stack:
             n = stack.pop()
             for key, c in list(n.children.items()):
@@ -728,7 +749,7 @@ class RadixCache:
             if leaf.snapshot is not None:
                 self.evicted["flush", leaf.snapshot.spare] += 1
             self._remove_leaf(leaf, demote=False)
-        self.flushing = bool(self.root.children)
+        self.flushing = any(r.children for r in self.roots.values())
 
     # ---- invariants ----
     def check(self, owners: Iterable = (), owned_slots: Iterable[tuple[str, int]] = (),

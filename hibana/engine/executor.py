@@ -21,6 +21,7 @@ from hibana.engine.media import Encoder, check as check_media, text_ids
 from hibana.engine.mrope import NO_IMAGES, RopeLayout
 from hibana.engine.sampling_rng import request_seed
 from hibana.engine import think_close
+from hibana.engine.think_guard import apply_think_guard as _apply_think_guard
 from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams
 from hibana.cache.kv_pool import KV_DTYPE, KvPool
 from hibana.cache.ledger import Ledger, after_plan_bytes
@@ -261,9 +262,27 @@ class Executor:
         self.use_graphs = True
 
 
+    @property
+    def available_loop_passes(self) -> tuple[int, ...]:
+        """Loop depths this executor can serve (single-depth unless the model exposes multiple)."""
+        avail = getattr(getattr(self, "model", None), "available_loop_passes", None)
+        if avail is not None:
+            return tuple(avail)
+        loop = getattr(getattr(self, "target", None), "loop", None)
+        if loop and loop[2] > 1:
+            return (loop[2],)
+        return (1,)
+
+    @property
+    def default_loop_passes(self) -> int:
+        return self.available_loop_passes[-1]
+
     # ---- lifecycle ----
-    def validate_request(self, prompt_ids: list[int], params: SamplingParams, media: tuple = ()) -> None:
+    def validate_request(self, prompt_ids: list[int], params: SamplingParams, media: tuple = (), *, loop_passes: int | None = None) -> None:
         params.validate()
+        if loop_passes is not None:
+            if type(loop_passes) is not int or loop_passes not in self.available_loop_passes:
+                raise InvalidRequest(f"unsupported loop_passes={loop_passes!r}; supported: {self.available_loop_passes}")
         if not isinstance(prompt_ids, list) or not prompt_ids:
             raise InvalidRequest("prompt must be a non-empty token list")
         if media and self.vision is None:
@@ -292,14 +311,19 @@ class Executor:
         if len(prompt_ids) + params.max_new_tokens + padding > self.kv_pool.num_pages - 1:
             raise InvalidRequest("request plus speculative scratch exceeds KV pool capacity")
 
-    def admit(self, prompt_ids: list[int], params: SamplingParams, req: Request | None = None) -> Request:
-        self.validate_request(prompt_ids, params, req.media if req is not None else ())
+    def admit(self, prompt_ids: list[int], params: SamplingParams, req: Request | None = None, *, loop_passes: int | None = None) -> Request:
+        if req is not None:
+            passes = req.loop_passes if loop_passes is None else loop_passes
+        else:
+            passes = self.default_loop_passes if loop_passes is None else loop_passes
+        self.validate_request(prompt_ids, params, req.media if req is not None else (), loop_passes=passes)
         if params.stop_token_ids is None:
             params = replace(params, stop_token_ids=self.target.stop_token_ids)
         if req is None:
-            req = Request(prompt_ids=list(prompt_ids), params=params)
+            req = Request(prompt_ids=list(prompt_ids), params=params, loop_passes=passes)
         else:
             req.params = params
+            req.loop_passes = passes
         if req.generator is None and not params.greedy:
             req.generator = self.sampler.generator(params.seed)
             req.rng_seed = request_seed(params.seed)
@@ -311,7 +335,7 @@ class Executor:
             self.images.prefetch(req.media, req.prefill_pos)
         return req
 
-    def can_admit(self, prompt_ids: list[int], reserve_tokens: int = 0) -> bool:
+    def can_admit(self, prompt_ids: list[int], reserve_tokens: int = 0, *, loop_passes: int | None = None) -> bool:
         ledger = getattr(self, "ledger", None)
         if ledger is not None and not all_reduce_min(ledger.above_floor())[0]:
             # Unified memory: pool IDs being free does not mean DRAM is. Hold
@@ -320,11 +344,13 @@ class Executor:
             # A collective with more than one rank: the scheduler calls it in lockstep.
             self.floor_holds = getattr(self, "floor_holds", 0) + 1
             return False
-        return self.state.can_admit(prompt_ids, reserve_tokens)
+        ns = self.default_loop_passes if loop_passes is None else loop_passes
+        return self.state.can_admit(prompt_ids, reserve_tokens, namespace=ns)
 
-    def prefetch(self, prompt_ids: list[int], reserve_tokens: int = 0) -> bool:
+    def prefetch(self, prompt_ids: list[int], reserve_tokens: int = 0, *, loop_passes: int | None = None) -> bool:
         """The queue head's SSD restore, before `can_admit` (`StateManager.prefetch`): False while it is still reading."""
-        return self.state.prefetch(prompt_ids, reserve_tokens)
+        ns = self.default_loop_passes if loop_passes is None else loop_passes
+        return self.state.prefetch(prompt_ids, reserve_tokens, namespace=ns)
 
     def admission_reserve(self, req: Request, limit: int) -> int:
         padding = self.spec.k if self.spec is not None and (req.params.greedy or not self.spec.proposer.requirements.greedy_only) else 0
@@ -470,7 +496,7 @@ class Executor:
 
     def forget(self, req: Request) -> None:
         """A queued request was cancelled: anything held for its admission goes."""
-        self.state.forget(req.prefill_ids)
+        self.state.forget(req.prefill_ids, namespace=req.loop_passes)
 
     # ---- steps ----
     def _prefix_attention(self, new_tokens: list[int], prefix_lens: list[int], kv_indices: torch.Tensor) -> tuple | None:
@@ -639,6 +665,7 @@ class Executor:
             seq_len=t,
             prefix_len=start,
             prefix_pages=req.pages[:start] if start else None,
+            loop_passes=req.loop_passes,
         )
         self._image_rows(ctx, [(req, start, end, 0)])
         if start:
@@ -662,6 +689,9 @@ class Executor:
         get their first token sampled."""
         if len(chunks) == 1:
             return self._prepare_single_prefill(chunks[0][0], chunks[0][1])
+        passes = chunks[0][0].loop_passes
+        if any(r.loop_passes != passes for r, _ in chunks):
+            raise ValueError("prefill_batch requires homogeneous loop_passes")
         started = time.perf_counter()
         ids_list, pos_list, page_list, cu, kv_indptr, kv_indices = [], [], [], [0], [0], []
         seq_slots, prefix_lens, seq_lens = [], [], []
@@ -694,6 +724,7 @@ class Executor:
             checkpoint_positions=[p for _, p, _ in checkpoints],
             checkpoint_slots=[s for _, _, s in checkpoints],
             checkpoint_seqs=[i for i, _, _ in checkpoints],
+            loop_passes=passes,
         )
         self._image_rows(ctx, spans)
         if any(prefix_lens):
@@ -783,14 +814,18 @@ class Executor:
 
         text = (self.target.first_text_token, self.target.vocab_size)  # the ids random prompts draw from
         params = SamplingParams(max_new_tokens=1)
-        a = self.admit(random_ids(300, 11, *text), params)
-        self.prefill(a, max_tokens=256)  # chunk 1
-        self.prefill(a)  # chunk 2 with prefix
-        b = self.admit(random_ids(40, 12, *text), params)
-        c = self.admit(random_ids(70, 13, *text), params)
-        self.prefill_batch([(b, 40), (c, 70)])
-        for r in (a, b, c):
-            self.release(r)
+        depths = getattr(self, "available_loop_passes", (1,))
+        default_passes = getattr(self, "default_loop_passes", depths[-1])
+        admit = (lambda ids, p, passes: self.admit(ids, p, loop_passes=passes)) if len(depths) > 1 else (lambda ids, p, _passes: self.admit(ids, p))
+        for passes in depths:
+            a = admit(random_ids(300, 11, *text), params, passes)
+            self.prefill(a, max_tokens=256)  # chunk 1
+            self.prefill(a)  # chunk 2 with prefix
+            b = admit(random_ids(40, 12, *text), params, passes)
+            c = admit(random_ids(70, 13, *text), params, passes)
+            self.prefill_batch([(b, 40), (c, 70)])
+            for r in (a, b, c):
+                self.release(r)
         from hibana import fork
         from hibana.engine.config import current
         _warm_chunk = current().warmup_prefill_tokens if fork.arith() else 0  # HIBANA_WARMUP_PREFILL_TOKENS
@@ -836,6 +871,13 @@ class Executor:
             self.prefill(f)
             self.decode_step([f])
             self.release(f)
+            for passes in depths:
+                if passes == default_passes:
+                    continue
+                g = admit(random_ids(50, 31 + passes, *text), spec_params, passes)
+                self.prefill(g)
+                self.decode_step([g])
+                self.release(g)
             self.spec.reset_stats()
         self.flush_cache()
         torch.cuda.synchronize()
@@ -854,6 +896,9 @@ class Executor:
         With speculative decoding on, greedy requests go through spec rounds
         and sampled ones through the plain step."""
         assert 0 < len(reqs) <= self.max_batch
+        passes = reqs[0].loop_passes
+        if any(r.loop_passes != passes for r in reqs):
+            raise ValueError("decode_step requires homogeneous loop_passes")
         spec_reqs = [r for r in reqs if self.spec is not None and self.spec.ready(r)
                      and (r.params.greedy or not self.spec.proposer.requirements.greedy_only)]
         if spec_reqs and self.spec.depth_policy.choose(reqs) == 0:
@@ -885,6 +930,7 @@ class Executor:
                 side=(reqs, seqs),
                 variant=variant,
                 rope_positions=rope_positions,
+                loop_passes=passes,
             )
             if self.spec is not None:
                 logits, out = result
@@ -899,6 +945,7 @@ class Executor:
                 rope_positions=upload(rope_positions, torch.int64, self.device) if rope_positions is not None else None,
                 slots=upload([r.slot for r in reqs], torch.int32, self.device),
                 out_pages=new_pages, decode_wrapper=self._decode_wrapper, batch_size=len(reqs),
+                loop_passes=passes,
             )
             if self._features_wanted() is not None:
                 ctx.feature_request = self._features_wanted()
@@ -912,6 +959,7 @@ class Executor:
                            fence_par_flags=[think_close.fence_par(r) for r in reqs])
         next_tokens = self.sampler.sample(logits, [r.params for r in reqs], [r.generator for r in reqs],
                                           sample_masks(reqs, logits.shape[-1])).tolist()
+        next_tokens = [int(_apply_think_guard(r, [int(tok)])[-1]) for r, tok in zip(reqs, next_tokens)]
         if self.spec is not None and self.spec.proposer.requirements.capabilities.batched_commit:
             pending = [[r.output_ids[-1]] for r in reqs]
             for r in reqs:

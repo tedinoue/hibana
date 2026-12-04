@@ -115,10 +115,10 @@ class EngineLoop:
                 raise EngineUnavailable("engine unavailable")
             self.inbox.put(cmd)
 
-    async def submit(self, prompt_ids: list[int], params: SamplingParams, media: tuple = ()) -> Ticket:
+    async def submit(self, prompt_ids: list[int], params: SamplingParams, media: tuple = (), *, loop_passes: int | None = None) -> Ticket:
         loop = asyncio.get_running_loop()
         ticket = Ticket(queue=asyncio.Queue(), loop=loop, ready=loop.create_future())
-        self._enqueue(("submit", prompt_ids, params, ticket, media))
+        self._enqueue(("submit", prompt_ids, params, ticket, media, loop_passes))
         try:
             await ticket.ready
         except asyncio.CancelledError:
@@ -149,7 +149,8 @@ class EngineLoop:
         ("flush",) or ("stop",). The primary records it for the other ranks."""
         kind, result = cmd[0], None
         if kind == "submit":
-            result = self.sched.submit(*cmd[1:])
+            _, ids, params, media, loop_passes = cmd
+            result = self.sched.submit(ids, params, media, loop_passes=loop_passes)
         elif kind == "cancel":
             req = next((r for r in (*self.sched.queue, *self.sched.prefilling, *self.sched.running) if r.request_id == cmd[1]), None)
             if req is not None:
@@ -187,11 +188,11 @@ class EngineLoop:
     def _handle(self, cmd) -> None:
         kind = cmd[0]
         if kind == "submit":
-            _, ids, params, ticket, media = cmd
+            _, ids, params, ticket, media, loop_passes = cmd
             if self.tp.size > 1 and not params.greedy and params.seed is None:
                 params.seed = secrets.randbits(64)  # every rank samples with the same generator
             try:
-                req = self._apply(("submit", ids, params, media))
+                req = self._apply(("submit", ids, params, media, loop_passes))
             except (QueueFull, InvalidRequest) as exc:
                 _notify(ticket.loop, _resolve, ticket.ready, None, exc)
                 return

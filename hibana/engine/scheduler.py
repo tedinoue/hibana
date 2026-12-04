@@ -102,15 +102,24 @@ class Scheduler:
         self.running: list[Request] = []
         self.metrics = Metrics()
         self._next_id = 1
+        self._pass_depth = hasattr(executor, "available_loop_passes")
 
 
     # ---- API ----
-    def submit(self, prompt_ids: list[int], params: SamplingParams, media: tuple = ()) -> Request:
-        self.ex.validate_request(prompt_ids, params, media)
+    def submit(self, prompt_ids: list[int], params: SamplingParams, media: tuple = (), *, loop_passes: int | None = None) -> Request:
+        passes = getattr(self.ex, "default_loop_passes", 1) if loop_passes is None else loop_passes
+        if self._pass_depth:
+            self.ex.validate_request(prompt_ids, params, media, loop_passes=passes)
+        else:
+            if type(passes) is not int or passes != 1:
+                from hibana.engine.sampler import InvalidRequest
+                raise InvalidRequest(f"unsupported loop_passes={passes!r}; supported: (1,)")
+            self.ex.validate_request(prompt_ids, params, media)
         if len(self.queue) >= self.cfg.max_queued:
             self.metrics.rejected += 1
             raise QueueFull(f"{len(self.queue)} requests queued")
         req = Request(prompt_ids=list(prompt_ids), params=params, request_id=self._next_id,
+                      loop_passes=passes,
                       media=tuple(replace(m) for m in media))  # each request's own encode state
         self._next_id += 1
         if self.sink is not None and params.trace:
@@ -213,9 +222,12 @@ class Scheduler:
             limit = self.cfg.reserve_tokens
             reserve = self.ex.admission_reserve(req, limit) + sum(
                 self.ex.admission_reserve(r, limit) for r in (*self.prefilling, *self.running) if not r.finished)
-            if prefetch is not None and not prefetch(req.prefill_ids, reserve):
-                break  # its stored prefix is still coming back from the SSD
-            if not self.ex.can_admit(req.prefill_ids, reserve):
+            if prefetch is not None:
+                ready = prefetch(req.prefill_ids, reserve, loop_passes=req.loop_passes) if self._pass_depth else prefetch(req.prefill_ids, reserve)
+                if not ready:
+                    break  # its stored prefix is still coming back from the SSD
+            admittable = self.ex.can_admit(req.prefill_ids, reserve, loop_passes=req.loop_passes) if self._pass_depth else self.ex.can_admit(req.prefill_ids, reserve)
+            if not admittable:
                 break
             self.ex.admit(req.prompt_ids, req.params, req)
             self.queue.pop(0)
@@ -242,13 +254,17 @@ class Scheduler:
         waits = self._prefill_waits
         order = sorted(self.prefilling, key=lambda r: (waits.get(r.request_id, 0) < self.cfg.prefill_max_waits, r.prefill_len - r.prefill_pos))
         ready = getattr(self.ex, "prefill_ready", None)  # not in ExecutionBackend: test executors lack it
+        target_passes: int | None = None
         for req in order:
             if budget <= 0:
                 break
+            if target_passes is not None and req.loop_passes != target_passes:
+                continue
             n = min(budget, chunk, req.prefill_len - req.prefill_pos)
             if req.media and n > 0 and ready is not None:
                 n = ready(req, n, wait=not self.running)
             if n > 0:
+                target_passes = req.loop_passes
                 chunks.append((req, n))
                 budget -= n
         served = {r.request_id for r, _ in chunks}
@@ -272,18 +288,25 @@ class Scheduler:
         self._reap()
         if not self.running:
             return
-        batch = list(self.running)
-        before = {r.request_id: len(r.output_ids) for r in batch}
-        while batch:
-            try:
-                self.ex.decode_step(batch)
-                break
-            except MemoryError:
-                victim = max(batch, key=lambda r: r.request_id)  # newest arrival
-                self._retract(victim)
-                batch = [r for r in batch if r is not victim]
+        groups: dict[int, list[Request]] = {}
+        for r in self.running:
+            groups.setdefault(r.loop_passes, []).append(r)
+        for group in groups.values():
+            self._reap()
+            batch = [r for r in group if r in self.running]
+            if not batch:
+                continue
+            before = {r.request_id: len(r.output_ids) for r in batch}
+            while batch:
+                try:
+                    self.ex.decode_step(batch)
+                    break
+                except MemoryError:
+                    victim = max(self.running, key=lambda r: r.request_id)  # newest arrival overall
+                    self._retract(victim)
+                    batch = [r for r in batch if r is not victim]
+            self.metrics.decode_tokens += sum(len(r.output_ids) - before[r.request_id] for r in batch)
         self.metrics.decode_steps += 1
-        self.metrics.decode_tokens += sum(len(r.output_ids) - before[r.request_id] for r in batch)
 
     def _retract(self, req: Request) -> None:
         for lst in (self.prefilling, self.running):

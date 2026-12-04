@@ -94,13 +94,15 @@ class ForwardContext:
     # The model's own side inputs for this forward (its `forward_extras()`; e.g. Flash-Next's PLE rows and
     # sparse-attention bookkeeping, model/flashnext/extras.py). None for a model without any.
     extras: object = None
+    # Active recurrent-depth pass count for this homogeneous forward (1: base model; >1: looped core passes).
+    loop_passes: int = 1
 
     @property
     def query_start_loc(self) -> torch.Tensor:
         return torch.tensor([0, self.seq_len], dtype=torch.int32, device=self.positions.device)
 
 
-def scratch_prefill_context(t: int, device: torch.device) -> ForwardContext:
+def scratch_prefill_context(t: int, device: torch.device, *, loop_passes: int = 1) -> ForwardContext:
     """Context for a stand-alone prefill without pools (parity tools)."""
     return ForwardContext(
         mode="prefill",
@@ -108,4 +110,5 @@ def scratch_prefill_context(t: int, device: torch.device) -> ForwardContext:
         state_pool=None,
         positions=torch.arange(t, dtype=torch.int64, device=device),
         seq_len=t,
+        loop_passes=loop_passes,
     )

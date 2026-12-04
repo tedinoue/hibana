@@ -26,8 +26,15 @@ def stash_qsa_guide(layer_id: int, selected, steps: int) -> None:
     cfg = current()
     if selected is not None and steps and cfg.mtp_qsa_guide and layer_id == cfg.qsa_guide_layer:
         rows = int(selected[0].shape[0])
-        if (rows, steps) not in QSA_GUIDE:
-            print(f"qsa guide stash layer {layer_id} rows {rows} steps {steps}", flush=True)
+        existing = QSA_GUIDE.get((rows, steps))
+        if (existing is not None and existing[0].shape == selected[0].shape
+                and existing[0].dtype == selected[0].dtype and existing[0].device == selected[0].device):
+            # Keep one static guide buffer address per (rows, steps) so dual-depth graphs share AcceptGraphs binding.
+            existing[0].copy_(selected[0])
+            if len(existing) > 1 and len(selected) > 1 and existing[1] is not None and selected[1] is not None:
+                existing[1].copy_(selected[1])
+            return
+        print(f"qsa guide stash layer {layer_id} rows {rows} steps {steps}", flush=True)
         QSA_GUIDE[rows, steps] = selected
 
 class FlashNextAttention(Attention):

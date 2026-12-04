@@ -50,7 +50,8 @@ class DecodeGraphs:
         self.max_context = executor.max_context
         self._pool = torch.cuda.graph_pool_handle()
         self.variants = graph_variants(executor)
-        self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
+        self.depths = getattr(executor, "available_loop_passes", (1,))
+        self._graphs: dict[tuple[int, str, int], torch.cuda.CUDAGraph] = {}
         self._static: dict[int, dict] = {}
         self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper] = {}
         self._ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
@@ -79,7 +80,7 @@ class DecodeGraphs:
         indices = torch.cat(pages)
         self.ex.attention.decode(self._wrappers[b], indptr, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
 
-    def _ctx(self, b: int, variant: str = "dense") -> ForwardContext:
+    def _ctx(self, b: int, variant: str = "dense", loop_passes: int = 1) -> ForwardContext:
         st = self._static[b]
         ctx = ForwardContext(
             feature_request=self.ex.spec.proposer.requirements.features if self.ex.spec is not None else FeatureRequest(),
@@ -93,6 +94,7 @@ class DecodeGraphs:
             decode_wrapper=self._wrappers[b],
             batch_size=b,
             extras=st["side"],
+            loop_passes=loop_passes,
         )
         if variant == "selecting":
             ctx = dataclasses.replace(ctx, extras=self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
@@ -115,27 +117,30 @@ class DecodeGraphs:
             # Dummy rows: slot 0, one page (page 0). Position 0 keeps rope in range.
             dummy_pages = [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(b)]
             self._plan(b, [1] * b, dummy_pages)
-            for variant in self.variants:
-                ctx = self._ctx(b, variant)
+            for passes in self.depths:
+                for variant in self.variants:
+                    ctx = self._ctx(b, variant, passes)
 
-                def warm():
-                    self.ex.model.logits(self.ex.model.forward(st["tokens"], ctx)["norm"])
+                    def warm(ctx=ctx):
+                        self.ex.model.logits(self.ex.model.forward(st["tokens"], ctx)["norm"])
 
-                def body():
-                    out = self.ex.model.forward(st["tokens"], ctx)
-                    st["logits", variant] = self.ex.model.logits(out["norm"])
-                    st["out", variant] = out
-                self._graphs[b, variant] = graph_set.capture(self._pool, body, warmup=warm)
-                if log:
-                    log(f"  captured {'selecting ' if variant == 'selecting' else ''}decode graph for batch {b}")
+                    def body(ctx=ctx, variant=variant, passes=passes):
+                        out = self.ex.model.forward(st["tokens"], ctx)
+                        st["logits", variant, passes] = self.ex.model.logits(out["norm"])
+                        st["out", variant, passes] = out
+                    self._graphs[b, variant, passes] = graph_set.capture(self._pool, body, warmup=warm)
+                    if log:
+                        d_note = f" (T={passes})" if len(self.depths) > 1 else ""
+                        log(f"  captured {'selecting ' if variant == 'selecting' else ''}decode graph for batch {b}{d_note}")
 
     def pick(self, b: int) -> int:
         return graph_set.pick(self.sizes, b)
 
     def run(self, tokens: list[int], positions: list[int], slots: list[int], out_pages: torch.Tensor, pages: list[torch.Tensor], *, return_features=False,
-            side=None, variant: str = "dense", rope_positions: list[int] | None = None):
+            side=None, variant: str = "dense", rope_positions: list[int] | None = None, loop_passes: int | None = None):
         """Returns logits [b, V] for the b real rows; `side` is (requests, seqs) for the model's side inputs,
         `variant` the graph to replay ("selecting": some row past Flash-Next's indexer budget)."""
+        passes = getattr(self.ex, "default_loop_passes", 1) if loop_passes is None else loop_passes
         b = len(tokens)
         size = self.pick(b)
         st = self._static[size]
@@ -153,8 +158,8 @@ class DecodeGraphs:
         counts = [p.shape[0] for p in pages] + [1] * pad
         all_pages = list(pages) + [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(pad)]
         self._plan(size, counts, all_pages)
-        self._graphs[size, variant].replay()
-        out, logits = st["out", variant], st["logits", variant]
+        self._graphs[size, variant, passes].replay()
+        out, logits = st["out", variant, passes], st["logits", variant, passes]
         if return_features:
             features = {"norm": out["norm"][:b]}
             if "features" in out:

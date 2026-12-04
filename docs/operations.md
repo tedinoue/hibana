@@ -269,11 +269,15 @@ Four of the knobs take more than the table shows:
   RULER v2 at 32K unchanged. `HIBANA_STABLE_NUMERICS=1` makes `auto` use the original. The original's eager
   prefill selection runs SM121 kernels with the same pages (`exact`, and `fast` past 32K: 128K prefill -11%,
   [flashnext.md](flashnext.md#sparse-attention-past-2048-tokens)).
-- **`HIBANA_LOOP_PASSES`, `HIBANA_LOOP_ADAPTER`, `HIBANA_LOOP_CD_OMEGA`, `HIBANA_LOOP_CD_REF`** (Flash-Next):
-  recurrent-depth execution visits core layers `L16..31` `HIBANA_LOOP_PASSES` times per token (`1` is the shipped
-  checkpoint; `> 1` requires `HIBANA_LOOP_ADAPTER` pointing to a pre-folded MLX sidecar directory and `HIBANA_SSD=0`).
-  Optional `HIBANA_LOOP_CD_OMEGA` applies LoopCD-Hidden extrapolation before coda `L32` (`0.0` off);
-  `HIBANA_LOOP_CD_REF=first|prev` overrides the sidecar's reference pass (`first` anchors on pass 0, `prev` on pass `T - 1`).
+- **`HIBANA_LOOP_PASSES`, `HIBANA_LOOP_ADAPTER`, `HIBANA_LOOP_CD_OMEGA`, `HIBANA_LOOP_CD_REF`, `HIBANA_LOOP_ROUTER`** (Flash-Next):
+  recurrent-depth execution visits core layers `L16..31` up to `HIBANA_LOOP_PASSES` times per token (`1` is the shipped
+  checkpoint; `> 1` requires `HIBANA_LOOP_ADAPTER` pointing to a pre-folded MLX sidecar directory and `HIBANA_SSD=0`,
+  and enables depths `1..HIBANA_LOOP_PASSES` simultaneously with per-depth prefix-cache namespaces). Optional
+  `HIBANA_LOOP_CD_OMEGA` applies LoopCD-Hidden extrapolation before coda `L32` (`0.0` off);
+  `HIBANA_LOOP_CD_REF=first|prev` overrides the sidecar's reference pass (`first` anchors on pass 0, `prev` on pass
+  `T - 1`). `HIBANA_LOOP_ROUTER=auto|off` (`auto` default) routes chat and Messages requests across loaded depths
+  ([API](api.md#chat-controls)); `off` serves every unlabelled request at `HIBANA_LOOP_PASSES` while still honoring
+  explicit `loop_passes` overrides and model aliases.
 
 A new lossy option enters `fast` (and so `throughput`) only through the lossy-change gate
 ([CONTRIBUTING](../CONTRIBUTING.md#judge-a-lossy-option)).

@@ -254,5 +254,8 @@ def test_build_loop_attaches_core_loras_to_extra_visits_and_coda_loras_to_the_co
     assert m.visit_layers[48].moe.lora is lora_of(48)
     assert lora_of(49).prefix == "pass.1.layers.17"  # an extra visit always gets its handle; the sidecar decides which projections it has
     assert lora_of(16) is None and m.layers[16].moe.lora is None  # pass 0 stays untouched
-    assert m.layers[32].mixer.lora.prefix == "coda.layers.32" and m.layers[39].moe.lora.prefix == "coda.layers.39"
-    assert m.layers[33].mixer.lora is None and m.layers[40].mixer.lora is None and m.layers[5].mixer.lora is None
+    assert m.visit_layers[32].mixer.lora.prefix == "coda.layers.32" and m.visit_layers[39].moe.lora.prefix == "coda.layers.39"
+    # Base self.layers[0..47] stay 100% clean (zero coda LoRA leakage) for T=1 requests on the same model.
+    assert all(l.mixer.lora is None and l.moe.lora is None for l in m.layers)
+    assert m.visit_layers[33].mixer.lora is None and m.visit_layers[40].mixer.lora is None and m.visit_layers[5].mixer.lora is None
+    assert m.available_loop_passes == (1, 2) and sorted(m.plans) == [2]

@@ -80,6 +80,7 @@ def _sampling_from(body: dict, max_default: int = 512) -> SamplingParams:
         accept_top_k=integer(body.get("accept_top_k", sp.get("accept_top_k", 1))),
         accept_margin=body.get("accept_margin", sp.get("accept_margin", 0.0)),
         accept_soft=soft if soft is not None else ACCEPT_SOFT_DEFAULT,
+        think_guard=body.get("think_guard", sp.get("think_guard")),
     )
     given = [k in body or k in sp for k in ("accept_top_k", "accept_margin")]
     if params.greedy and not any(given) and ACCEPT_DEFAULT != (1, 0.0):

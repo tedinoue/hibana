@@ -257,13 +257,15 @@ class FlashNext:
         return None
 
     def _build_loop(self, target: Target) -> None:
-        """The looped trial (cal/specs/HIBANA_LOOPED_SPEC.md): the visit schedule, a layer view for every extra visit, the adapter."""
+        """The looped trial: per-depth visit schedules, shallow layer views for extra visits and coda LoRAs, and the adapter."""
         from hibana.model.flashnext.loop_adapter import LayerLora, LoopAdapter
         if get_tp_info().size != 1:
             raise ValueError("the looped trial's adapter is the single-rank geometry: tensor parallelism is not supported")
         from hibana.model.flashnext.loop_plan import visit_plan, visit_view
         start, end, passes = target.loop
-        self.plan = visit_plan(len(self.layers), target.loop)
+        self.plans = {p: visit_plan(len(self.layers), (start, end, p)) for p in range(2, passes + 1)}
+        self.plan = self.plans[passes]
+        self.available_loop_passes = tuple(range(1, passes + 1))
         self.visit_layers = list(self.layers) + [visit_view(self.layers[s.index], s.vid) for s in self.plan if s.kind == "layer" and s.p > 0]
         directory = current().loop_adapter
         if not directory:
@@ -282,24 +284,31 @@ class FlashNext:
             self.loop_cd_ref = cfg_ref
         else:
             self.loop_cd_ref = a.loop_cd_ref
-        # LoRAs: an extra core visit takes `pass.{p}.layers.{L}`, the coda layers (only in a looped run) `coda.layers.{L}`; pass 0 has none.
-        # The visit views own their mixer and moe objects, so attaching never touches pass 0; the coda layers are the checkpoint's own objects.
+        # LoRAs: an extra core visit takes `pass.{p}.layers.{L}`, coda layers take `coda.layers.{L}`; pass 0 has none.
+        # Coda layers with a LoRA are shallow-copied via visit_view so self.layers[0..47] stays clean for T=1 requests.
         for st in self.plan:
             if st.kind != "layer":
                 continue
             prefix = f"pass.{st.p}.layers.{st.index}" if st.p > 0 else f"coda.layers.{st.index}"
             if st.p == 0 and not a.has_prefix(prefix):
                 continue
-            layer = self.visit_layers[st.vid]
+            if st.p == 0:
+                layer = visit_view(self.layers[st.index], st.vid)
+                self.visit_layers[st.vid] = layer
+            else:
+                layer = self.visit_layers[st.vid]
             lora = LayerLora(a, prefix)
             layer.mixer.lora = layer.moe.lora = lora
 
-    def _looped_forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, out: dict) -> torch.Tensor:
+    def _looped_forward(self, hyper: torch.Tensor, input_ids: torch.Tensor, ctx: ForwardContext, out: dict, *, passes: int | None = None) -> torch.Tensor:
         """The looped token: pass 0 as the checkpoint runs it, then for each extra pass the workspace entry and layers start..end-1 on
         their own cache ids with the cross-pass mixer before each, then optional LoopCD-Hidden, then the coda. Any adapter edit changes
         the stream, so the norm the previous layer fused for the next one (`normed`) is dropped and the next layer is not fused into."""
-        start, end, passes = self.target.loop
-        steps, adapter = self.plan, self.loop_adapter
+        start, end, max_passes = self.target.loop
+        passes = max_passes if passes is None else passes
+        plans = getattr(self, "plans", None)
+        steps = plans[passes] if plans is not None else self.plan
+        adapter = self.loop_adapter
         cd_omega = getattr(self, "loop_cd_omega", 0.0)
         normed = anchor = s_prev = s_0 = None
         for k, st in enumerate(steps):
@@ -340,10 +349,13 @@ class FlashNext:
         if capture:
             out["embed"] = x
             out["layers"] = []
-        if getattr(self, "loop_passes", 1) > 1:
+        passes = getattr(ctx, "loop_passes", getattr(self, "loop_passes", 1))
+        if passes > 1:
+            if getattr(self, "loop_passes", 1) < passes:
+                raise ValueError(f"requested loop_passes={passes} exceeds loaded max {getattr(self, 'loop_passes', 1)}")
             if capture:
                 raise NotImplementedError("per-layer capture is not defined for the looped trial")
-            out["norm"] = self._looped_forward(hyper, input_ids, ctx, out)
+            out["norm"] = self._looped_forward(hyper, input_ids, ctx, out, passes=passes)
             return out
         normed = None
         for i, layer in enumerate(self.layers):
@@ -362,9 +374,10 @@ class FlashNext:
         out["norm"] = hyper
         return out
 
-    def prefill(self, input_ids: torch.Tensor, capture: bool = False) -> dict:
+    def prefill(self, input_ids: torch.Tensor, capture: bool = False, *, loop_passes: int | None = None) -> dict:
         """Stand-alone prefill without pools (parity tools)."""
-        return self.forward(input_ids, scratch_prefill_context(input_ids.shape[0], self.device), capture)
+        passes = getattr(self, "loop_passes", 1) if loop_passes is None else loop_passes
+        return self.forward(input_ids, scratch_prefill_context(input_ids.shape[0], self.device, loop_passes=passes), capture)
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:

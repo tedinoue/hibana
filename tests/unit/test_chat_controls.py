@@ -259,3 +259,189 @@ def test_openai_responses_report_served_name(alias, expected, route, stream):
             assert response.json()['model'] == expected
 
     asyncio.run(scenario())
+
+
+def _dual_depth_app(router_mode='auto'):
+    from hibana.engine import config
+
+    submitted = []
+
+    async def submit(ids, params, media=(), *, loop_passes=None):
+        submitted.append((params, loop_passes))
+        q = asyncio.Queue()
+        q.put_nowait(([2], True, 'stop'))
+        return SimpleNamespace(queue=q, req=SimpleNamespace(prefix_len=0, loop_passes=loop_passes, spec_rounds=0))
+
+    sched = SimpleNamespace(ex=SimpleNamespace(
+        available_loop_passes=(1, 2), default_loop_passes=2,
+        target=SimpleNamespace(name='flashnext'), spec=None,
+    ))
+    engine = SimpleNamespace(submit=submit, cancel=Mock(), sched=sched, stats=lambda: {}, healthy=True)
+    tok = SimpleNamespace(encode=Mock(return_value=[1, 2]), decode=lambda ids, **kwargs: 'ok')
+    tmpl = SimpleNamespace(render=Mock(return_value='prompt'))
+    with config.using(config.current().replace(loop_router=router_mode)):
+        app = create_app(engine, tok, tmpl, {'model_path': 'RadixArk/FlashNext', 'target': 'flashnext', 'context_length': 4096})
+    return app, submitted
+
+
+def test_loop_router_models_aliases_and_auto_table():
+    from hibana.api import validation
+
+    old_defaults = (validation.ACCEPT_DEFAULT, validation.ACCEPT_SOFT_DEFAULT, validation.ACCEPT_SOFT_GATE)
+    validation.set_accept_default(3, 2.0, soft=0.35, soft_gate=(3, 2.0))
+    try:
+        async def scenario():
+            app, submitted = _dual_depth_app('auto')
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                ids = [m['id'] for m in (await client.get('/v1/models')).json()['data']]
+                assert ids == ['RadixArk/FlashNext', 'flashnext-t1', 'flashnext-t2', 'flashnext-auto']
+
+                # 1. Auto Direct (enable_thinking=False) -> T=1, fast accept
+                r = await client.post('/v1/chat/completions', json={
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'temperature': 0.0,
+                    'chat_template_kwargs': {'enable_thinking': False},
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '1'
+                assert r.headers['x-hibana-route-rule'] == 'auto_direct'
+                assert r.headers['x-hibana-accept'] == '3:2.0'
+                assert submitted[-1][1] == 1 and submitted[-1][0].relaxed
+
+                # 2. Auto Tools present -> T=1, fast accept
+                tool = [{'type': 'function', 'function': {'name': 'bash', 'parameters': {'type': 'object'}}}]
+                r = await client.post('/v1/chat/completions', json={
+                    'messages': [{'role': 'user', 'content': 'run ls'}],
+                    'tools': tool,
+                    'temperature': 0.0,
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '1'
+                assert r.headers['x-hibana-route-rule'] == 'auto_tools'
+                assert submitted[-1][1] == 1 and submitted[-1][0].relaxed
+
+                # 3. Auto Deep <think> (no active tools) -> T=2, exact accept (1:0.0, soft=0.0)
+                r = await client.post('/v1/chat/completions', json={
+                    'messages': [{'role': 'user', 'content': 'prove it'}],
+                    'temperature': 0.0,
+                    'stream': True,
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '2'
+                assert r.headers['x-hibana-route-rule'] == 'auto_think'
+                assert r.headers['x-hibana-accept'] == 'exact'
+                assert submitted[-1][1] == 2 and not submitted[-1][0].relaxed
+
+                # 4. Explicit loop_passes overrides tools and model alias; caller accept_* is never clobbered
+                r = await client.post('/v1/chat/completions', json={
+                    'model': 'flashnext-t1',
+                    'messages': [{'role': 'user', 'content': 'hard tool task'}],
+                    'tools': tool,
+                    'extra_body': {'loop_passes': 2},
+                    'temperature': 0.0,
+                    'accept_top_k': 2,
+                    'accept_margin': 1.0,
+                    'think_guard': False,
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '2'
+                assert r.headers['x-hibana-route-rule'] == 'explicit'
+                assert r.headers['x-hibana-accept'] == '2:1.0'
+                assert submitted[-1][1] == 2 and submitted[-1][0].think_guard is False
+
+                # 5. Model aliases work directly (flashnext-t1 on <think>, flashnext-t2 on direct)
+                r = await client.post('/v1/chat/completions', json={
+                    'model': 'flashnext-t1',
+                    'messages': [{'role': 'user', 'content': 'quick thought'}],
+                })
+                assert r.status_code == 200 and r.headers['x-hibana-loop-passes'] == '1'
+                assert r.headers['x-hibana-route-rule'] == 'model_alias'
+
+                # 6. Anthropic /v1/messages routes too and passes headers + think_guard
+                r = await client.post('/v1/messages', json={
+                    'model': 'flashnext-auto',
+                    'max_tokens': 16,
+                    'messages': [{'role': 'user', 'content': 'solve'}],
+                    'think_guard': False,
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '2'
+                assert r.headers['x-hibana-route-rule'] == 'auto_think'
+                assert submitted[-1][0].think_guard is False
+
+                # 6b. Tool-less summary turn after prior tool history stays in T=1 (auto_tools) to avoid cold ns=2 re-prefill
+                r = await client.post('/v1/chat/completions', json={
+                    'messages': [
+                        {'role': 'user', 'content': 'check files'},
+                        {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'ls', 'arguments': '{}'}}]},
+                        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'a.py'},
+                    ],
+                })
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '1'
+                assert r.headers['x-hibana-route-rule'] == 'auto_tools'
+
+                # 6c. Non-chat /generate under multi-depth auto uses DEPTH_ACCEPT_MODE for default_passes (exact at T=2)
+                r = await client.post('/generate', json={'text': 'hi', 'sampling_params': {'max_new_tokens': 8}})
+                assert r.status_code == 200
+                assert r.headers['x-hibana-loop-passes'] == '2'
+                assert r.headers['x-hibana-accept'] == 'exact'
+
+                # 7. Invalid depths / aliases return HTTP 400
+                for bad in (
+                    {'messages': [{'role': 'user', 'content': 'hi'}], 'loop_passes': 3},
+                    {'messages': [{'role': 'user', 'content': 'hi'}], 'loop_passes': True},
+                    {'messages': [{'role': 'user', 'content': 'hi'}], 'loop_passes': 'fast'},
+                    {'model': 'flashnext-t3', 'messages': [{'role': 'user', 'content': 'hi'}]},
+                    {'messages': [{'role': 'user', 'content': 'hi'}], 'think_guard': 'no'},
+                ):
+                    r = await client.post('/v1/chat/completions', json=bad)
+                    assert r.status_code == 400, (bad, r.status_code, r.text)
+
+            # 8. HIBANA_LOOP_ROUTER=off keeps static default_loop_passes while still honoring explicit overrides
+            app_off, sub_off = _dual_depth_app('off')
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app_off), base_url='http://test') as client:
+                r = await client.post('/v1/chat/completions', json={
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'chat_template_kwargs': {'enable_thinking': False},
+                })
+                assert r.status_code == 200 and r.headers['x-hibana-loop-passes'] == '2'
+                assert r.headers['x-hibana-route-rule'] == 'default'
+                r2 = await client.post('/v1/chat/completions', json={
+                    'model': 'flashnext-t1',
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                })
+                assert r2.status_code == 200 and r2.headers['x-hibana-loop-passes'] == '1'
+                assert sub_off[-1][1] == 1
+
+        asyncio.run(scenario())
+    finally:
+        validation.set_accept_default(*old_defaults[0], soft=old_defaults[1], soft_gate=old_defaults[2])
+
+
+def test_per_request_think_guard_override(monkeypatch):
+    from hibana.engine import config, think_guard
+    from hibana.engine.sampler import SamplingParams
+
+    monkeypatch.setattr(think_guard.fork, 'arith', lambda: True)
+    with config.using(config.current().replace(think_guard=True, think_soft_bias=5.5, think_soft_start=10, think_soft_end=20)):
+        r_off = SimpleNamespace(prompt_ids=[think_guard.think_ids()[0]], output_ids=[1] * 50,
+                                params=SamplingParams(max_new_tokens=64, think_guard=False, stop_token_ids=(2,)))
+        assert think_guard.think_close_bias(r_off) == 0.0
+        # Even when budget is exceeded, think_guard=False returns emitted untouched
+        assert think_guard.apply_think_guard(r_off, [10, 11, 198]) == [10, 11, 198]
+
+        r_on = SimpleNamespace(prompt_ids=[think_guard.think_ids()[0]], output_ids=[1] * 50,
+                               params=SamplingParams(max_new_tokens=64, think_guard=True, stop_token_ids=(2,)))
+        assert think_guard.think_close_bias(r_on) > 0.0
+        assert think_guard.apply_think_guard(r_on, [10, 11, 198])[-1] == think_guard.close_id()
+
+        # _latch_exact clears relaxed acceptance for both greedy and sampled requests
+        r_greedy = SimpleNamespace(params=SamplingParams(temperature=0.0, accept_top_k=3, accept_margin=2.0))
+        assert r_greedy.params.relaxed
+        think_guard._latch_exact(r_greedy)
+        assert not r_greedy.params.relaxed and r_greedy.params.accept_top_k == 1 and r_greedy.params.accept_margin == 0.0
+        r_sampled = SimpleNamespace(params=SamplingParams(temperature=1.0, accept_soft=0.35, accept_top_k=3, accept_margin=2.0))
+        assert r_sampled.params.relaxed
+        think_guard._latch_exact(r_sampled)
+        assert not r_sampled.params.relaxed and r_sampled.params.accept_soft == 0.0

@@ -11,9 +11,12 @@ def snaps(slots: dict, auxiliary: dict | None = None, spare: bool = False) -> li
 
 class FakePool:
     def __init__(self, n):
-        self.num_slots = n
+        self.num_slots = self.num_pages = n
         self._free = list(range(n - 1, 0, -1))
         self.freed = []
+
+    def copy_slot(self, src: int, dst: int) -> None:
+        pass
 
     @property
     def free_count(self):
@@ -151,3 +154,96 @@ def test_snapshot_pressure_preserves_kv_and_the_locked_resume_state():
     cache.evict(need_slots=19)  # unlocked now: the leaf goes whole, and the dead KV above it with it
     assert last in st.freed and cache.cached_tokens == 0 and cache.pruned == 1
     assert st.free_count == 19 and kv.free_count == 999
+
+
+def test_namespaces_isolate_prefixes_and_evict_under_shared_lru():
+    cache, kv, st = make()
+    ids = [10, 20, 30, 40]
+    p1, s1 = kv.alloc(4), st.alloc_slot()
+    p2, s2 = kv.alloc(4), st.alloc_slot()
+    assert cache.insert(ids, p1, snaps({4: s1}), namespace=1) == 0
+    assert cache.insert(ids, p2, snaps({4: s2}), namespace=2) == 0
+    m1 = cache.match(ids + [99], namespace=1)
+    m2 = cache.match(ids + [99], namespace=2)
+    m3 = cache.match(ids + [99], namespace=3)
+    assert m1.length == 4 and m1.snapshot_slot == s1 and m1.pages.tolist() == p1.tolist()
+    assert m2.length == 4 and m2.snapshot_slot == s2 and m2.pages.tolist() == p2.tolist()
+    assert m3.length == 0 and m3.raw_length == 0
+    n1 = cache.node_at(ids, namespace=1)
+    n2 = cache.node_at(ids, namespace=2)
+    assert n1 is not None and n2 is not None and n1 is not n2
+    assert len(n1.key) == len(n1.pages) == 4 and len(n2.key) == len(n2.pages) == 4
+    assert cache.cached_tokens == 8 and cache.evictable_size() == 8 and cache.state_evictable_size() == 2
+    cache.check()
+    # Lock namespace 2 and force KV eviction: namespace 1 goes, namespace 2 stays protected.
+    owner = object()
+    lock = cache.lock(n2, owner=owner)
+    assert cache.evictable_size() == 4 and cache.protected_size() == 4
+    cache.check(owners=[owner])
+    saved_free = kv._free
+    kv._free = []
+    cache.evict(need_pages=1)
+    kv._free = saved_free + kv._free
+    assert cache.match(ids + [99], namespace=1).length == 0
+    assert cache.match(ids + [99], namespace=2).snapshot_slot == s2
+    assert cache.cached_tokens == 4
+    cache.check(owners=[owner])
+    cache.unlock(lock)
+    cache.flush()
+    assert not cache.flushing and cache.cached_tokens == 0
+    assert st.free_count == 19 and kv.free_count == 999
+    cache.check()
+
+
+def test_state_manager_can_admit_and_lifecycle_respect_namespace():
+    from hibana.cache.request_state import StateManager
+    from hibana.engine.request import Request
+    from hibana.engine.sampler import SamplingParams
+
+    kv, st = FakePool(17), FakePool(9)  # 16 usable KV pages, 8 usable state slots
+    # StateManager.admit calls recurrent.alloc() with no args -> returns an int slot
+    st.alloc = st.alloc_slot
+    cache = RadixCache(kv, st, torch.device("cpu"))
+    sm = StateManager(kv, st, cache)
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    prompt2 = prompt + [99]
+    params = SamplingParams(max_new_tokens=2, stop_token_ids=())
+
+    r1 = Request(prompt_ids=list(prompt), params=params, loop_passes=1)
+    assert sm.can_admit(prompt, reserve=4, namespace=1)
+    sm.admit(r1, prompt)
+    sm.commit_prefill(r1, len(prompt))
+    r1.push(42)
+    sm.release(r1)  # caches prompt[:10] (snapshot at 10) in namespace=1
+    sm.check()
+
+    # Hold a lock on namespace 1 (another active T=1 request sharing the 10-token prefix):
+    # 10 cached (locked) + 1 own = 11 used, 5 free, 0 evictable.
+    r_hold = Request(prompt_ids=list(prompt2), params=params, loop_passes=1)
+    sm.admit(r_hold, prompt2)
+    assert r_hold.prefix_len == 10
+    sm.check()
+
+    # Namespace 1 shares the 10 locked pages (needs 1 + 4 = 5 <= 5); namespace 2 has no hit (needs 11 + 4 = 15 > 5).
+    assert sm.can_admit(prompt2, reserve=4, namespace=1)
+    assert not sm.can_admit(prompt2, reserve=4, namespace=2)
+    sm.retract(r_hold)
+    sm.check()
+
+    # After r_hold releases its lock, namespace 2 can evict namespace 1 to fit, and still gets prefix_len == 0.
+    assert sm.can_admit(prompt2, reserve=4, namespace=2)
+    r2 = Request(prompt_ids=list(prompt2), params=params, loop_passes=2)
+    sm.admit(r2, prompt2)
+    assert r2.prefix_len == 0  # must not hit namespace 1
+    sm.commit_prefill(r2, len(prompt2))
+    r2.push(43)
+    sm.release(r2)
+    sm.check()
+
+    # A second loop_passes=2 request hits namespace 2's cached prefix.
+    r3 = Request(prompt_ids=prompt2 + [100], params=params, loop_passes=2)
+    sm.admit(r3, r3.prompt_ids)
+    assert r3.prefix_len == 11
+    sm.check()
+    sm.release(r3)
+    sm.check()
