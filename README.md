@@ -53,6 +53,13 @@ This branch's own changes are:
   virtual per-pass KV and GDN SSM state across `L16..31`, pre-folded MLX sidecar loader (`v3` and `v4`
   `delta_rms_match` schemas), CUDA-graph capture for looped decode/verify, and optional LoopCD-Hidden
   (`HIBANA_LOOP_CD_OMEGA`, `HIBANA_LOOP_CD_REF`)
+- **Dynamic per-request smart loop router (`hibana/api/router.py`, `HIBANA_LOOP_ROUTER=auto`):** serves
+  `T = 1` and `T = 2` concurrently from one engine with per-depth KV/SSM prefix-cache namespaces,
+  homogeneous-depth CUDA-graph scheduling, per-depth speculative acceptance (`T=1` fast relaxed, `T=2`
+  exact), model aliases (`flashnext-auto`, `flashnext-t1`, `flashnext-t2`), and per-request
+  `extra_body.loop_passes` / `think_guard` overrides
+- Line-start-only fence parity in `hibana/engine/think_close.py` (fixing odd-parity `</think>` lockout on
+  inline prose code-fence quotes inside `<think>`)
 - the `HIBANA_FORK` switch and its two groups, so that `off` reproduces upstream
 - depth inheritance for batch sizes the profile doesn't name (batch 6)
 - a strided expert grid and a side stream for the shared expert
@@ -61,12 +68,20 @@ This branch's own changes are:
 On upstream's head-to-head the base fork's extra kernel changes measure between neutral and +4%. The large
 speed gains are Preston's, and the recurrent-depth reasoning gains are Jason's and Alexey's.
 
-## Looped Flash-Next
+## Looped Flash-Next + Smart Loop Router
 
 Looped Flash-Next runs the 48-layer model as **prelude (`L0..15`) -> core (`L16..31`) repeated `T` passes ->
 coda (`L32..47`)**, keeping independent KV-cache and GDN recurrent-state slots for every pass of `L16..31`,
 applying each pass's boundary norm/scale and pre-folded LoRA deltas, and optionally applying LoopCD-Hidden
-extrapolation before `L32`. All looped settings are documented in [docs/operations.md](docs/operations.md#settings).
+extrapolation before `L32`. With `HIBANA_LOOP_ROUTER=auto`, a single server dynamically routes each request
+to the optimal depth:
+
+- **Direct / non-thinking (`enable_thinking=false`):** `T = 1` (fast relaxed acceptance)
+- **Tool-calling & multi-turn agentic loops (`tools` or tool history present):** `T = 1` (fast relaxed acceptance)
+- **Single-turn deep `<think>` reasoning (`enable_thinking=true`, no tools):** `T = 2` (exact `1:0.0` acceptance)
+- **Explicit override:** pass `model: "flashnext-t1"` / `"flashnext-t2"` / `"flashnext-auto"`, or `extra_body: {"loop_passes": 1 | 2 | "auto"}`. Responses include `X-Hibana-Loop-Passes`, `X-Hibana-Route-Rule`, and `X-Hibana-Accept` headers.
+
+All looped and router settings are documented in [docs/operations.md](docs/operations.md#settings) and [docs/api.md](docs/api.md).
 
 ### Download the sidecar and run
 
@@ -78,18 +93,27 @@ hf download sliderforthewin/Looped-Qwen3.8-Flash-Next \
   --local-dir "$HIBANA_RESULTS/loop-adapters/Looped-Qwen3.8-Flash-Next"
 ```
 
-Launch `flashnext` with `T = 2` on one DGX Spark (3-bit `--fast`, FP32 GDN recurrent state, SSD cache off):
+Launch `flashnext` with the **Smart Loop Router (`T=1` + `T=2` on one server)** on one DGX Spark (3-bit `--fast`, full `keep=10` routed experts, FP32 GDN recurrent state, SSD cache off):
 
 ```bash
 HIBANA_LOOP_PASSES=2 \
+HIBANA_LOOP_ROUTER=auto \
 HIBANA_LOOP_ADAPTER="$HIBANA_RESULTS/loop-adapters/Looped-Qwen3.8-Flash-Next/mlx/default_t2" \
+HIBANA_MOE_KEEP=10 \
+HIBANA_MOE_BUDGET=0 \
 HIBANA_SSM_STATE=fp32 \
 HIBANA_SSD=0 \
+HIBANA_MAX_BATCH=6 \
 HIBANA_LOOP_CD_OMEGA=0.0 \
+HIBANA_THINK_GUARD=1 \
+HIBANA_THINK_MAX_TOKENS=44000 \
+HIBANA_THINK_BUDGET_FRAC=0.90 \
 uv run hibana serve flashnext --fast --port 30004
 ```
 
 Key settings:
+- **`HIBANA_LOOP_ROUTER=auto`:** enables dynamic per-request `T=1`/`T=2` routing and exposes `flashnext-auto`, `flashnext-t1`, and `flashnext-t2` aliases on one server.
+- **`HIBANA_MOE_KEEP=10` / `HIBANA_MOE_BUDGET=0`:** keeps all 10 routed experts active (avoiding `--fast`'s `keep=4` quality drop on coding/math).
 - **`HIBANA_SSM_STATE=fp32` (strongly recommended):** Flash-Next's `--fast` default `int8` quantized GDN
   recurrent state drops `LiveCodeBench v6` by 25 percentage points on this hardware; switching SSM state
   to `fp32` restores full coding accuracy at negligible cost in memory or throughput.
@@ -100,7 +124,7 @@ Key settings:
 
 ### Looped quality on 1× DGX Spark (3-bit W3 + FP32 SSM)
 
-#### Jason Titus 336-item greedy scorecard (3-way paired: `T=1`, `T=2`, `T=3`)
+#### 1. Jason Titus 336-item greedy scorecard (3-way paired: `T=1`, `T=2`, `T=3`)
 
 All three arms ran on the same single DGX Spark with the 3-bit calibrated checkpoint (`W3`), `HIBANA_SSM_STATE=fp32`,
 `HIBANA_MOE_KEEP=10`, `HIBANA_MOE_BUDGET=0`, exact `1:0.0` verification acceptance, `HIBANA_THINK_GUARD=0`,
@@ -114,30 +138,30 @@ All three arms ran on the same single DGX Spark with the 3-bit calibrated checkp
 | — LiveCodeBench v6 (40) | 15 (37.5%) | **26 (65.0%)** | 21 (52.5%) | **+27.5 pp** (`p=0.0074`) |
 | **Direct non-`<think>` total (216)** | **191 (88.4%)** | 174 (80.6%) | 175 (81.0%) | -7.9 pp (`3W/20L`, `p=0.0005`) |
 | **Overall (336)** | 273 (81.3%) | 272 (81.0%) | 261 (77.7%) | -0.3 pp |
-| **Simple `enable_thinking` router** (`Direct -> T=1`, `<think> -> T=2`) | — | **289 (86.0%)** | — | **+4.8 pp** over `T=1` alone |
+| **Smart router (`Direct -> T=1`, `<think> -> T=2`)** | — | **289 (86.0%)** | — | **+4.8 pp** over `T=1` alone |
 
 On Deep `<think>`, `T=2` also significantly outperforms `T=3` on the current `default_t2` sidecar (`18W/6L`,
 `p = 0.0227`, -18.1% tokens).
 
-#### SWE-bench Verified (`n=20` arm64 subset, `mini-swe-agent` native `bash` tool calls)
+#### 2. Live-production Smart Router (`flashnext-auto`, `temp=1.0, top_p=0.95, top_k=20`, 49k `<think>` cap)
 
-Paired 2-way run across 9 repositories (`thinking=True`, greedy `temp=0.0`, `step_limit=60`, graded with the
-official `swebench` arm64 Docker harness, 0 infrastructure errors):
+Single `flashnext-auto` server (`keep=10`, `fp32` SSM, `c=4`, `T=1` fast relaxed on Direct, `T=2` exact on Deep `<think>`), with our patched `think_close.py` line-start fence fix + `HIBANA_THINK_GUARD=1` (`44k / 0.90`) on LiveCodeBench v6:
 
-| Arm | Resolved | `<15m` (9) | `15m-1h` (7) | `1-4h` (4) | Total turns | Total completion tokens |
-|---|---:|---:|---:|---:|---:|---:|
-| **`T=1` base** | **16/20 (80.0%)** | 7/9 | 7/7 | 2/4 | 791 | 320,557 |
-| **`T=2` (`default_t2`)** | 14/20 (70.0%) | 7/9 | 6/7 | 1/4 | **635** | **274,802** |
-
-Exact paired McNemar is a statistical tie (`1W/3L`, `p = 0.625`; 13 solved by both, union `17/20 = 85.0%`).
-On the 13 issues solved by both arms, `T=2` cut mean turns by **-31.9%** (`24.0` vs `35.2`) and mean
-completion tokens by **-50.3%** (`7,305` vs `14,692`).
+| Suite (items) | Route | Score | Notes |
+|---|---|---:|---|
+| **LiveCodeBench v6 (`n=40`)** | `T=2` exact | **`37 / 40 (92.5%)`** | **Easy `10/10`, Medium `12/12`, Hard `15/18`**; `0` caps, `0` repetition loops (`31/40 = 77.5%` under strict `<=24k` cap) |
+| **AIME 2025 (`n=30`)** | `T=2` exact | **`27 / 30 (90.0%)`** | `1` cap (`49k`) |
+| **GPQA Diamond (`n=50`)** | `T=2` exact | **`46 / 50 (92.0%)`** | `1` cap (`49k`) |
+| **Deep `<think>` composite (`n=120`)** | `T=2` exact | **`110 / 120 (91.7%)`** | vs H200 FP8 Merged `104 / 120 (86.7%)` |
+| **Direct (`n=216`)** | `T=1` fast | **`182 / 216 (84.3%)`** | HumanEval+ `151/164` + Direct52 `31/52` (`temp=1.0`) |
+| **Pooled composite (`n=336`)** | `flashnext-auto` | **`292 / 336 (86.9%)`** | vs H200 FP8 Merged `287 / 336 (85.4%)` |
 
 #### Practical takeaway
 
 `T=2` gives a large, statistically significant boost on single-turn deep reasoning (`<think>`), while `T=1`
 remains stronger on direct non-thinking queries and faster for multi-turn tool-using agent loops. Routing
-direct and tool-calling traffic to `T=1` and single-turn deep `<think>` traffic to `T=2` captures both gains.
+direct and tool-calling traffic to `T=1` and single-turn deep `<think>` traffic to `T=2` captures both gains
+from one DGX Spark server.
 
 ---
 
