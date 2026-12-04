@@ -41,17 +41,36 @@ def applies(tok) -> bool:
     return tok._tok.id_to_token(CLOSE_ID) == "</think>"  # None past the vocabulary; an API change raises, not hides
 
 
+# Maximum tokens an odd fence parity can mask </think> before expiring (safety cap against BPE-split fences).
+FENCE_VETO_MAX = 2048
+
+
+def _fence_spec(surface: str) -> tuple[int, int]:
+    """Return (starts_fence, after_nl_fences) for a vocab token surface.
+
+    Only line-start triple-backtick fences (at line start after optional spaces/tabs) toggle fence parity.
+    Inline prose mentions (e.g. 'Return only a single ```python code block') never toggle parity.
+    """
+    if "```" not in surface:
+        return 0, 0
+    parts = surface.replace("Ċ", "\n").split("\n")
+    starts = 1 if parts[0].lstrip(" Ġ\t").startswith("```") else 0
+    after_nl = sum(1 for p in parts[1:] if p.lstrip(" Ġ\t").startswith("```"))
+    return starts, after_nl
+
+
 def install(ex, tok) -> None:
     """Attach the ends-in-newline and fence-count tables plus a decode fn to the
     executor (`ex`). `tok` is the api SnapshotTokenizer."""
     global ACTIVE
     vocab = tok._tok.get_vocab(with_added_tokens=True)
     # The model's vocabulary is wider than the tokenizer's (Flash-Next: 248,320 logits, 248,077 entries): an id in the gap
-    # is a legal prompt id and a possible sample, and it indexes these tables (2026-12-01).
+    # is a legal prompt id and a possible sample, and it indexes these tables.
     size = max(max(vocab.values()) + 1, int(getattr(getattr(ex, "target", None), "vocab_size", 0) or 0))
     table = torch.zeros(size, dtype=torch.bool)
-    global _FENCE_HOST, _BT_HOST, _DQ_HOST
-    _FENCE_HOST = [0] * size
+    global _NL_HOST, _FENCE_HOST, _BT_HOST, _DQ_HOST
+    _NL_HOST = [False] * size
+    _FENCE_HOST = [0] * size  # packed: bit 0 = line-start fence at token start, bits 1+ = after-newline fences in token
     _BT_HOST = [(0, 0, 0)] * size  # (has newline, backticks in whole token, backticks after its last newline)
     _DQ_HOST = [(0, 0, 0)] * size  # same for double quotes
     fence = torch.zeros(size, dtype=torch.int32)
@@ -60,15 +79,15 @@ def install(ex, tok) -> None:
     for surface, i in vocab.items():
         if surface.endswith("Ċ") or surface.endswith("\n"):
             table[i] = True
-        n = surface.count("```")
-        if n:
-            _FENCE_HOST[i] = n
-            fence[i] = n
+            _NL_HOST[i] = True
+        starts, after_nl = _fence_spec(surface)
+        packed = (after_nl << 1) | starts
+        if packed:
+            _FENCE_HOST[i] = packed
+            fence[i] = packed
         nl_at = max(surface.rfind("Ċ"), surface.rfind("\n"))
         tail = surface[nl_at + 1:] if nl_at >= 0 else surface
-        # Every token with a newline starts a new line, whether or not it also holds a quote. As carried from recipe 0006
-        # only a token holding BOTH got the newline flag (none of the 200 newline tokens does), so the line never reset
-        # and one odd quote in thinking masked </think> on every later line (2026-12-01).
+        # Every token with a newline starts a new line, whether or not it also holds a quote.
         has_nl = 1 if nl_at >= 0 else 0
         for host, dev, mark in ((_BT_HOST, bt, "`"), (_DQ_HOST, dq, '"')):
             full, after = min(surface.count(mark), 255), min(tail.count(mark), 255)
@@ -83,7 +102,8 @@ def install(ex, tok) -> None:
     ACTIVE = True  # last: an install that raised part-way leaves the text parser in charge
 
 
-_FENCE_HOST: list[int] = []  # "```" count per token id, set by install
+_NL_HOST: list[bool] = []  # ends-in-newline per token id, set by install
+_FENCE_HOST: list[int] = []  # packed line-start fence counts per token id, set by install
 _BT_HOST: list[tuple[int, int, int]] = []  # (has newline, ` count, ` count after last newline) per token
 _DQ_HOST: list[tuple[int, int, int]] = []  # same for double quotes
 
@@ -91,9 +111,9 @@ _DQ_HOST: list[tuple[int, int, int]] = []  # same for double quotes
 def uninstall() -> None:
     """Undo install()'s module state. An engine built without the mask calls this, so that an earlier engine in the same
     process (Qwen, fork on) does not leave the id parser and its tables switched on for it."""
-    global ACTIVE, _FENCE_HOST, _BT_HOST, _DQ_HOST
+    global ACTIVE, _NL_HOST, _FENCE_HOST, _BT_HOST, _DQ_HOST
     ACTIVE = False
-    _FENCE_HOST, _BT_HOST, _DQ_HOST = [], [], []
+    _NL_HOST, _FENCE_HOST, _BT_HOST, _DQ_HOST = [], [], [], []
 
 
 def think_open(r, decode=None) -> bool:
@@ -128,12 +148,27 @@ def _detect(r, decode) -> bool:
 def note(r, token: int) -> None:
     """Track thinking state from each emitted token (Request.push)."""
     OPEN_ID, CLOSE_ID = _think_ids()
+    out = getattr(r, "output_ids", ())
     if token == CLOSE_ID:
         r._think_open = False
-    elif token == OPEN_ID and len(getattr(r, "output_ids", ())) <= 1:
+    elif token == OPEN_ID and len(out) <= 1:
         r._think_open = True
     if _FENCE_HOST and token < len(_FENCE_HOST) and _FENCE_HOST[token]:
-        r._fence_par = (getattr(r, "_fence_par", 0) + _FENCE_HOST[token]) & 1
+        packed = _FENCE_HOST[token]
+        if len(out) <= 1:
+            at_line_start = True
+        else:
+            prev_tok = out[-2]
+            at_line_start = (
+                prev_tok == OPEN_ID
+                or bool(_NL_HOST and prev_tok < len(_NL_HOST) and _NL_HOST[prev_tok])
+            )
+        toggles = (packed >> 1) + ((packed & 1) if at_line_start else 0)
+        if toggles:
+            new_par = (getattr(r, "_fence_par", 0) + toggles) & 1
+            r._fence_par = new_par
+            if new_par:
+                r._fence_at = len(out)
     # Inline code span and quote parity on the current line: a token with a
     # newline starts a new line at its tail, else counts accumulate.
     if _BT_HOST and token < len(_BT_HOST):
@@ -144,8 +179,12 @@ def note(r, token: int) -> None:
 
 
 def fence_par(r) -> int:
-    """Whether the reasoning text so far has an odd count of ``` fences."""
-    return getattr(r, "_fence_par", 0)
+    """Whether the reasoning text so far is inside an open line-start ``` fence (bounded by FENCE_VETO_MAX)."""
+    if not getattr(r, "_fence_par", 0):
+        return 0
+    if len(getattr(r, "output_ids", ())) - getattr(r, "_fence_at", 0) > FENCE_VETO_MAX:
+        return 0
+    return 1
 
 
 def line_state(r) -> tuple[int, int]:
@@ -178,9 +217,15 @@ def verify(logits, requests, drafts, prev, nl, decode=None, fence=None, bt=None,
     prev_t = prev.to(device, non_blocking=True) if prev.device != device else prev
     legal = nl[prev_t]  # [b * s]: newline-ending previous token
     if fence is not None:
+        OPEN_ID = _think_ids()[0]
+        b, k = drafts.shape
         parity = torch.tensor([fence_par(r) for r in requests], dtype=torch.int32,
                               pin_memory=device.type == "cuda").to(device, non_blocking=True)
-        fc = fence[drafts].to(torch.int32).cumsum(1)  # [b, k] fence count through each draft
+        prev_mat = prev_t.reshape(b, k + 1)[:, :-1]  # [b, k]: token immediately before each draft
+        at_line_start = nl[prev_mat] | (prev_mat == OPEN_ID)
+        packed = fence[drafts].to(torch.int32)  # [b, k]
+        df = (packed >> 1) + ((packed & 1) * at_line_start.to(torch.int32))
+        fc = df.cumsum(1)  # [b, k] line-start fence count through each draft
         fc = torch.nn.functional.pad(fc, (1, 0))  # [b, k + 1]: count in drafts[:, :j]
         inside = ((parity.unsqueeze(1) + fc) % 2).reshape(-1).bool()  # [b * s]
         legal = legal & ~inside

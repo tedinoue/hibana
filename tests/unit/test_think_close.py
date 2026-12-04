@@ -8,7 +8,7 @@ import torch
 
 from hibana.engine import think_close as tc
 
-VOCAB = {"5": 0, '"': 1, "Ġscreen": 2, "Ċ": 3, "`": 4, "Ġplain": 5, "ĊĊ": 6, '"Ċ': 7, "```": 8, 'Ċ"': 9}
+VOCAB = {"5": 0, '"': 1, "Ġscreen": 2, "Ċ": 3, "`": 4, "Ġplain": 5, "ĊĊ": 6, '"Ċ': 7, "```": 8, 'Ċ"': 9, "Ġ```": 10, "python": 11, "Ċ```": 12}
 V = 300  # the model's vocabulary is wider than the tokenizer's (Flash-Next: 248,320 against 248,077)
 NL, QUOTE, TICK, PLAIN = VOCAB["Ċ"], VOCAB['"'], VOCAB["`"], VOCAB["Ġplain"]
 
@@ -104,3 +104,30 @@ def test_uninstall_clears_what_install_left_for_the_next_engine():
     tc.uninstall()                                                      # safe when nothing is installed
     from hibana.api import server
     assert server._think_marks(None, [tc.CLOSE_ID]) is None             # the text parser is back in charge
+
+
+def test_inline_prose_triple_backticks_do_not_mask_close():
+    ex = _ex()
+    # "plain ```python plain\n" inside <think> is an inline prose quote, not a fenced code block.
+    inline = [PLAIN, VOCAB["Ġ```"], VOCAB["python"], PLAIN, NL]
+    r = _req(inline)
+    assert tc.fence_par(r) == 0
+    assert _close_legal_after(ex, inline)
+    # Same inline prose quote inside a speculative verify draft block must not flip parity.
+    r0 = _req([PLAIN])
+    drafts = torch.tensor([[VOCAB["Ġ```"], VOCAB["python"], PLAIN, NL]])
+    prev = torch.tensor([PLAIN, VOCAB["Ġ```"], VOCAB["python"], PLAIN, NL])
+    z = _logits(5)
+    assert tc.verify(z, [r0], drafts, prev, ex._think_nl, fence=ex._think_fence, bt=ex._think_bt, dq=ex._think_dq)
+    assert bool(torch.isfinite(z[4, tc.CLOSE_ID]))
+    # A real line-start fence after newline (and an embedded "\n```" token) still masks until closed.
+    assert not _close_legal_after(ex, [PLAIN, NL, VOCAB["```"], VOCAB["python"], NL])
+    assert _close_legal_after(ex, [PLAIN, NL, VOCAB["```"], VOCAB["python"], NL, VOCAB["```"], NL])
+    assert not _close_legal_after(ex, [PLAIN, VOCAB["Ċ```"], NL])
+    assert _close_legal_after(ex, [PLAIN, VOCAB["Ċ```"], NL, VOCAB["```"], NL])
+    # An unclosed line-start fence expires after FENCE_VETO_MAX tokens so </think> is never permanently trapped.
+    r_stuck = _req([PLAIN, NL, VOCAB["```"], NL] + [PLAIN] * (tc.FENCE_VETO_MAX + 1) + [NL])
+    assert tc.fence_par(r_stuck) == 0
+    z = _logits(1)
+    assert tc.sample(z, [r_stuck], [NL], ex._think_nl, fence_par_flags=[tc.fence_par(r_stuck)])
+    assert bool(torch.isfinite(z[0, tc.CLOSE_ID]))

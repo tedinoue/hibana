@@ -335,8 +335,8 @@ def _log(r, msg: str) -> None:
 
 def _latch_exact(r) -> None:
     params = getattr(r, "params", None)
-    if params is not None and not getattr(params, "greedy", False) and getattr(params, "accept_soft", 0.0) > 0.0:
-        r.params = dataclasses.replace(params, accept_soft=0.0)  # a copy: the caller's params may serve other requests
+    if params is not None and getattr(params, "relaxed", False):
+        r.params = dataclasses.replace(params, accept_top_k=1, accept_margin=0.0, accept_soft=0.0)  # copy: caller's params may be shared
 
 
 def think_close_bias(r) -> float:
@@ -346,7 +346,7 @@ def think_close_bias(r) -> float:
     if _SOFT_BIAS_MAX <= 0.0:
         return 0.0
     params = getattr(r, "params", None)
-    if params is None or getattr(params, "ignore_eos", False):
+    if params is None or getattr(params, "ignore_eos", False) or getattr(params, "think_guard", None) is False:
         return 0.0
     st: _GuardState | None = getattr(r, "_tg_v2", None)
     if st is None:
@@ -436,7 +436,13 @@ def _track_tool_round(st: _GuardState, tokens: list[int]) -> None:
 def apply_think_guard(r, emitted: list[int], enabled_override: bool | None = None) -> list[int]:
     if current() is not _CFG:
         _resolve()
-    enabled = _ENABLED if enabled_override is None else enabled_override
+    req_override = getattr(getattr(r, "params", None), "think_guard", None)
+    if enabled_override is not None:
+        enabled = enabled_override
+    elif req_override is not None:
+        enabled = req_override
+    else:
+        enabled = _ENABLED
     if not enabled or not emitted:
         return emitted
 
